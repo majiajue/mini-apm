@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>io.mini</groupId>
+        <artifactId>mini-apm-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>agent-core</artifactId>
+    <name>mini-apm agent-core</name>
+
+    <dependencies>
+        <!-- 编译期只依赖 bridge；运行时由 bootstrap 加载器提供 -->
+        <dependency>
+            <groupId>io.mini</groupId>
+            <artifactId>bridge</artifactId>
+        </dependency>
+        <!-- 字节码织入；运行时 jar 在 dist/agent/lib/ 由 AgentClassLoader 加载 -->
+        <dependency>
+            <groupId>org.ow2.asm</groupId>
+            <artifactId>asm</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>agent-core</finalName>
+    </build>
+</project>

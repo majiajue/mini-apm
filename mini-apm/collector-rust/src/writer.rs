@@ -1,0 +1,242 @@
+use crate::{
+    db::{Backend, Db, Session},
+    ingest::{self, Kind},
+};
+use anyhow::{Result, bail};
+use serde_json::Value;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+
+type Reply = oneshot::Sender<Result<Value>>;
+type Action = Box<dyn FnOnce(Db<'_>) -> Result<Value> + Send>;
+
+enum Work {
+    Telemetry {
+        kind: Kind,
+        node: Value,
+        budget: OwnedSemaphorePermit,
+        reply: Reply,
+    },
+    Action(Action, Reply),
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub depth: AtomicU64,
+    pub depth_peak: AtomicU64,
+    pub bytes_peak: AtomicU64,
+    pub writes: AtomicU64,
+    pub success: AtomicU64,
+    pub rollback: AtomicU64,
+    pub failed: AtomicU64,
+    pub rejected: AtomicU64,
+    pub telemetry_batches: AtomicU64,
+}
+
+pub struct Writer {
+    send: Option<SyncSender<Work>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    budget: Arc<Semaphore>,
+    pub stats: Arc<Stats>,
+    pub connections: Arc<AtomicU64>,
+    pub limit: usize,
+    pub bytes: usize,
+    pub batch: usize,
+    pub flush: usize,
+    timeout: Duration,
+}
+
+impl Writer {
+    pub fn start(backend: Backend, bytes: usize, limit: usize) -> Result<(Self, Session)> {
+        let batch = crate::setting("MINI_WRITE_BATCH_SIZE", 500, 1, 4000)?;
+        let flush = crate::setting("MINI_WRITE_FLUSH_MS", 10, 0, 1000)?;
+        let timeout =
+            Duration::from_millis(
+                crate::setting("MINI_WRITE_TIMEOUT_MS", 10_000, 100, 60_000)? as u64,
+            );
+        let mut session = Session::new(backend);
+        session.run(|db| {
+            db.initialize()?;
+            ingest::init_writer(db)
+        })?;
+        let reader = session.reader()?;
+        let connections = session.opened.clone();
+        let (send, recv) = mpsc::sync_channel(limit);
+        let stats = Arc::new(Stats::default());
+        let worker_stats = stats.clone();
+        let worker = std::thread::Builder::new()
+            .name("mini-apm-writer".into())
+            .spawn(move || {
+                run(
+                    session,
+                    recv,
+                    &worker_stats,
+                    batch,
+                    Duration::from_millis(flush as u64),
+                )
+            })?;
+        Ok((
+            Self {
+                send: Some(send),
+                worker: Some(worker),
+                budget: Arc::new(Semaphore::new(bytes)),
+                stats,
+                connections,
+                limit,
+                bytes,
+                batch,
+                flush,
+                timeout,
+            },
+            reader,
+        ))
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.bytes - self.budget.available_permits()
+    }
+
+    pub async fn submit(&self, kind: Kind, node: Value, bytes: usize) -> Result<Value> {
+        let Ok(budget) = self.budget.clone().try_acquire_many_owned(bytes as u32) else {
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            self.stats.failed.fetch_add(1, Ordering::Relaxed);
+            bail!("write byte budget");
+        };
+        let (reply, result) = oneshot::channel();
+        self.stats
+            .bytes_peak
+            .fetch_max(self.used_bytes() as u64, Ordering::Relaxed);
+        self.enqueue(
+            Work::Telemetry {
+                kind,
+                node,
+                budget,
+                reply,
+            },
+            result,
+        )
+        .await
+    }
+
+    pub async fn action(
+        &self,
+        work: impl FnOnce(Db<'_>) -> Result<Value> + Send + 'static,
+    ) -> Result<Value> {
+        let (reply, result) = oneshot::channel();
+        self.enqueue(Work::Action(Box::new(work), reply), result)
+            .await
+    }
+
+    async fn enqueue(&self, work: Work, rx: oneshot::Receiver<Result<Value>>) -> Result<Value> {
+        let registered = self.stats.depth.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.send.as_ref().unwrap().try_send(work).is_err() {
+            self.stats.depth.fetch_sub(1, Ordering::Relaxed);
+            self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+            self.stats.failed.fetch_add(1, Ordering::Relaxed);
+            bail!("write queue unavailable");
+        }
+        self.stats
+            .depth_peak
+            .fetch_max(registered, Ordering::Relaxed);
+        // The transaction may finish after the HTTP deadline. Retried reports use the same IDs.
+        let result = match tokio::time::timeout(self.timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(anyhow::anyhow!("writer stopped")),
+            Err(_) => Err(anyhow::anyhow!("write timed out")),
+        };
+        if result.is_err() {
+            self.stats.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        drop(self.send.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn run(mut session: Session, recv: Receiver<Work>, stats: &Stats, max: usize, flush: Duration) {
+    let mut pending = None;
+    while let Some(work) = pending.take().or_else(|| recv.recv().ok()) {
+        match work {
+            Work::Action(action, reply) => {
+                stats.depth.fetch_sub(1, Ordering::Relaxed);
+                let result = session.run(|db| db.transaction(action));
+                observe(stats, &result, 1, false);
+                let _ = reply.send(result);
+            }
+            first @ Work::Telemetry { .. } => {
+                let deadline = Instant::now() + flush;
+                let mut batch = vec![first];
+                while batch.len() < max {
+                    let result =
+                        recv.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                    match result {
+                        Ok(work @ Work::Telemetry { .. }) => batch.push(work),
+                        Ok(action) => {
+                            pending = Some(action);
+                            break;
+                        }
+                        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                stats.depth.fetch_sub(batch.len() as u64, Ordering::Relaxed);
+                let result = session.run(|db| {
+                    db.transaction(|db| {
+                        ingest::write(
+                            db,
+                            batch.iter().map(|item| match item {
+                                Work::Telemetry { kind, node, .. } => (*kind, node),
+                                _ => unreachable!(),
+                            }),
+                        )
+                    })
+                });
+                observe(stats, &result, batch.len() as u64, true);
+                for item in batch {
+                    let Work::Telemetry { reply, budget, .. } = item else {
+                        unreachable!()
+                    };
+                    drop(budget);
+                    let reply_result = result
+                        .as_ref()
+                        .map(|_| Value::Null)
+                        .map_err(|_| anyhow::anyhow!("write transaction failed"));
+                    let _ = reply.send(reply_result);
+                }
+            }
+        }
+    }
+}
+
+fn observe<T>(stats: &Stats, result: &Result<T>, writes: u64, telemetry: bool) {
+    if result.is_ok() {
+        stats.success.fetch_add(1, Ordering::Relaxed);
+        stats.writes.fetch_add(writes, Ordering::Relaxed);
+        if telemetry {
+            stats.telemetry_batches.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        stats.rollback.fetch_add(1, Ordering::Relaxed);
+        // SQL error text can contain encoded telemetry. Report only a stable category by default.
+        let count = stats.rollback.load(Ordering::Relaxed);
+        if count == 1 || count.is_multiple_of(100) {
+            eprintln!("storage_write_failed total={count}");
+        }
+        if std::env::var("MINI_RUST_DEBUG_SQL").as_deref() == Ok("1") {
+            eprintln!("storage debug: {:#}", result.as_ref().err().unwrap());
+        }
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "mini-apm-collector"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+axum-server = { version = "0.9.2", features = ["tls-rustls"] }
+base64 = "0.23"
+duckdb = "=1.20001.0"
+flate2 = "1"
+getrandom = "0.4"
+hex = "0.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "net", "time"] }
