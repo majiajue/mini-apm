@@ -10,6 +10,14 @@
     <packaging>pom</packaging>
     <name>mini-apm</name>
 
+    <licenses>
+        <license>
+            <name>AGPL-3.0-only</name>
+            <url>https://www.gnu.org/licenses/agpl-3.0.html</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+
     <modules>
         <module>bootstrap</module>
         <module>bridge</module>
