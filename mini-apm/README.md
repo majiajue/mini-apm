@@ -49,6 +49,10 @@ bash scripts/start-all.sh  # collector(7070) + demo-order(8081) + demo-stock(808
 
 Rust Collector 默认在回环地址的 7072 端口使用 HTTPS，沿用探针数据格式和控制台 HTML。多租户使用独立的内嵌 DuckDB 文件，单租户可通过 `MINI_STORAGE_BACKEND=quack` 试用独立存储进程。安装、启动和对照测试命令见 [Rust Collector 试点](../docs/production-ingest.md#rust-collector-试点)。
 
+Rust 内嵌 DuckDB 默认每租户复用 2 条读连接（`MINI_QUERY_CONNECTIONS`），查询与写入可同时进行。基准数据生成及并发读写测试见[大数据量查询压测](../docs/production-ingest.md#大数据量查询压测)。
+
 7072 启动需要 TLS 证书、私钥及租户配置。每个租户配置上报、只读查询和管理凭据。Java、Node.js、Python 探针和两个日志采集脚本支持 `MINI_INGEST_TOKEN_FILE`。控制台以查询或管理令牌登录，登录、查询和管理请求写审计日志。应用 ERROR 日志在写入前脱敏。配置与持续混合压测命令见 [生产参数与异常采集](../docs/production-ingest.md#上报查询与管理鉴权)。
 
 使用 `MINI_TLS_BUNDLE_DIR` 和 `scripts/publish-tls-bundle.py` 可以热轮换证书。`scripts/archive-audit-s3.py` 提供 S3 Object Lock 集中归档和链校验。`scripts/benchmark-rotation-soak.py` 可执行双租户 24 小时持续验收，并在运行中换证。
+
+设置 `MINI_OTLP_PORT=4318` 后，标准 OpenTelemetry 客户端可以通过独立 HTTPS 端口上报链路、带关联 ID 的日志及指标。运行时指标页支持标准 JVM 指标和 HTTP 请求直方图。协议、鉴权与 [SDK 接入和混合压测命令](../docs/production-ingest.md#otlphttp-接入)见部署文档。

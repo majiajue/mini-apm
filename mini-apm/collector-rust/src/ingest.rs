@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy)]
 pub enum Kind {
     Trace,
+    OtlpSpan,
     Metric,
+    OtlpMetric,
     Event,
     Process,
     RequestLogs,
@@ -55,7 +57,7 @@ pub fn validate(kind: Kind, node: &Value) -> Result<()> {
     required(node, "service")?;
     required(node, "instance")?;
     match kind {
-        Kind::Trace => {
+        Kind::Trace | Kind::OtlpSpan => {
             let root = required(node, "rootSpanId")?;
             ensure!(
                 hex_id(root, 16) && hex_id(required(node, "traceId")?, 32),
@@ -83,6 +85,7 @@ pub fn validate(kind: Kind, node: &Value) -> Result<()> {
                 ensure!(span["tags"].is_object(), "invalid tags");
             }
         }
+        Kind::OtlpMetric => unreachable!("OTLP metrics are normalized before the writer"),
         Kind::Metric => {
             integer(node, "timestamp")?;
             for metric in node["metrics"]
@@ -200,6 +203,13 @@ const METRICS: Table = Table {
     ignored: None,
     json: Some("labels_json"),
 };
+const OTLP_METRICS: Table = Table {
+    name: "otlp_metric_points",
+    columns: "service,instance,language,timestamp_ms,time_nanos,metric_name,metric_type,value,labels_json,series_hash,metadata_json",
+    keys: &[0, 1, 4, 5, 9],
+    ignored: None,
+    json: None,
+};
 const EVENTS: Table = Table {
     name: "events",
     columns: "event_id,service,instance,timestamp_ms,event_type,message,payload_json",
@@ -244,6 +254,7 @@ pub fn init_writer(db: Db<'_>) -> Result<()> {
         &TRACES,
         &SPANS,
         &METRICS,
+        &OTLP_METRICS,
         &EVENTS,
         &PROCESSES,
         &REQUEST_LOGS,
@@ -365,6 +376,8 @@ pub fn write<'a>(db: Db<'_>, tasks: impl Iterator<Item = (Kind, &'a Value)>) -> 
     let mut traces = BTreeMap::new();
     let mut spans = BTreeMap::new();
     let mut metrics = BTreeMap::new();
+    let mut otlp_metrics = BTreeMap::new();
+    let mut otlp_processes = BTreeMap::new();
     let mut events = BTreeMap::new();
     let mut request_logs = BTreeMap::new();
     let mut application_errors = BTreeMap::new();
@@ -409,7 +422,7 @@ pub fn write<'a>(db: Db<'_>, tasks: impl Iterator<Item = (Kind, &'a Value)>) -> 
         let instance = node["instance"].as_str().unwrap();
         seen.insert((service, instance));
         match kind {
-            Kind::Trace => {
+            Kind::Trace | Kind::OtlpSpan => {
                 let id = value(node, "traceId");
                 let root_id = value(node, "rootSpanId");
                 let children = node["spans"].as_array().unwrap();
@@ -417,6 +430,16 @@ pub fn write<'a>(db: Db<'_>, tasks: impl Iterator<Item = (Kind, &'a Value)>) -> 
                     .iter()
                     .find(|span| span["spanId"] == node["rootSpanId"])
                     .unwrap();
+                // Linked OTLP fragments must remain searchable, but client and internal child
+                // spans do not represent additional requests in overview and alert aggregates.
+                let summary_count = if matches!(kind, Kind::OtlpSpan)
+                    && root["parentId"].is_string()
+                    && root["kind"] != "ENTRY"
+                {
+                    0
+                } else {
+                    children.len() as i64
+                };
                 insert(
                     &mut traces,
                     &TRACES,
@@ -429,7 +452,7 @@ pub fn write<'a>(db: Db<'_>, tasks: impl Iterator<Item = (Kind, &'a Value)>) -> 
                         number(root, "startMicros"),
                         number(root, "durationMicros"),
                         D::Boolean(children.iter().any(|s| boolean(s, "error"))),
-                        int(children.len() as i64),
+                        int(summary_count),
                         int(now),
                     ],
                 )?;
@@ -476,6 +499,44 @@ pub fn write<'a>(db: Db<'_>, tasks: impl Iterator<Item = (Kind, &'a Value)>) -> 
                     )?;
                 }
             }
+            Kind::OtlpMetric => {
+                let labels = canonical(&node["labels"]);
+                let identity = serde_json::json!([
+                    node["labels"],
+                    node["type"],
+                    node["otlp"]["unit"],
+                    node["otlp"]["scope"]
+                ]);
+                insert(
+                    &mut otlp_metrics,
+                    &OTLP_METRICS,
+                    vec![
+                        text(service),
+                        text(instance),
+                        value(node, "language"),
+                        number(node, "timestamp"),
+                        number(node, "timeNanos"),
+                        value(node, "name"),
+                        value(node, "type"),
+                        node["value"].as_f64().map(D::Double).unwrap_or(D::Null),
+                        text(labels),
+                        text(hash(&canonical(&identity))),
+                        text(canonical(&node["otlp"])),
+                    ],
+                )?;
+                otlp_processes
+                    .entry((service, instance))
+                    .or_insert_with(|| {
+                        vec![
+                    text(service), text(instance), value(node, "language"),
+                    D::Null, D::Null, D::Null, D::Null, int(now),
+                    text(serde_json::json!({
+                        "service": service, "instance": instance, "language": node["language"],
+                        "source": "otlp"
+                    }).to_string()),
+                ]
+                    });
+            }
             Kind::Event => {
                 let payload = canonical(node);
                 insert(
@@ -515,6 +576,7 @@ pub fn write<'a>(db: Db<'_>, tasks: impl Iterator<Item = (Kind, &'a Value)>) -> 
         (&TRACES, traces),
         (&SPANS, spans),
         (&METRICS, metrics),
+        (&OTLP_METRICS, otlp_metrics),
         (&EVENTS, events),
         (&APPLICATION_ERRORS, application_errors),
     ] {
@@ -539,6 +601,16 @@ pub fn write<'a>(db: Db<'_>, tasks: impl Iterator<Item = (Kind, &'a Value)>) -> 
          started_at_ms=excluded.started_at_ms,last_seen_ms=excluded.last_seen_ms,payload_json=excluded.payload_json"
     ))
     })?;
+    flush(
+        db,
+        &PROCESSES,
+        otlp_processes.into_values(),
+        |db, source| {
+            db.exec(&format!(
+                "INSERT INTO processes SELECT * FROM {source} ON CONFLICT DO NOTHING"
+            ))
+        },
+    )?;
     flush(
         db,
         &SEEN,
@@ -627,10 +699,10 @@ fn flush(
             .zip(table.columns.split(','))
             .map(|(value, column)| {
                 if *value == D::Null {
-                    Ok(if column == "pid" || column == "started_at_ms" {
-                        "NULL::BIGINT"
-                    } else {
-                        "NULL::VARCHAR"
+                    Ok(match column {
+                        "pid" | "started_at_ms" => "NULL::BIGINT",
+                        "value" => "NULL::DOUBLE",
+                        _ => "NULL::VARCHAR",
                     }
                     .into())
                 } else {

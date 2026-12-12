@@ -33,7 +33,7 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
 static CHINESE_PII: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:1[3-9][0-9]{9}|[0-9]{17}[0-9Xx])\b").unwrap());
 
-fn sensitive_key(key: &str) -> bool {
+pub(super) fn sensitive_key(key: &str) -> bool {
     let key: String = key
         .chars()
         .filter(|c| c.is_alphanumeric())
@@ -124,6 +124,10 @@ pub fn message(input: &str) -> String {
 
 pub fn logger(input: &str) -> String {
     bounded(text(input), 256)
+}
+
+pub fn span_text(input: &str, limit: usize) -> String {
+    bounded(text(input), limit)
 }
 
 pub fn application_batch(input: &Value) -> Value {

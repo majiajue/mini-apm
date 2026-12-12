@@ -181,6 +181,60 @@ python3 scripts/benchmark-rotation-soak.py \
   --output logs/tenant-soak --seconds 86400 --rotate-after 43200
 ```
 
+### OTLP/HTTP 接入
+
+给 Rust Collector 设置 `MINI_OTLP_PORT=4318` 可在同一进程开启独立的 HTTPS 接收端口。OTLP 端口需要已配置的 TLS 证书和鉴权，沿用原实例的租户和存储配置。用所属租户的上报凭据发送 Bearer 请求。控制台和既有探针入口继续使用 Collector 主端口。
+
+| OTLP/HTTP 路由 | 当前映射 |
+|---|---|
+| `POST /v1/traces` | 写入 Span 父子关系、状态及异常事件。HTTP 状态兼容 `http.response.status_code` 和早期 `http.status_code` |
+| `POST /v1/logs` | 携带 Trace ID、Span ID、时间的 HTTP 访问日志或 ERROR、FATAL 应用日志。HTTP 访问日志需包含方法、路径和状态码 |
+| `POST /v1/metrics` | Gauge、Sum、显式 Histogram，保留单位、聚合时间性和桶。使用主端口的 `GET /api/metrics?service=…&instance=…` 查询 |
+
+支持 `application/x-protobuf`、`application/json` 和标准 gzip。兼容 `http.request.method`、`url.path` 以及旧语义字段。请求日志路径剔除查询参数与片段。结构化应用错误在写入前执行脱敏。缺失 ID 或时间、未关联的一般日志及不具备投影条件的记录会出现在 OTLP 的部分拒绝计数里。单请求最多 4,096 条记录并沿用 Collector 的解压和队列字节上限。 [OTLP 规范](https://opentelemetry.io/docs/specs/otlp/)
+
+复验使用 Python OpenTelemetry SDK。将 `opentelemetry-exporter-otlp-proto-http` 装入测试虚拟环境后执行以下命令。脚本启动独立数据库和本地测试 CA，验证两种编码、旧协议、租户隔离及真实 HTTP 500。
+
+```bash
+python3 scripts/check-otlp.py \
+  --binary collector-rust/target/release/mini-apm-collector \
+  --output /tmp/mini-apm-otlp-check --otlp-port 4318
+```
+
+
+### 从 Java 上报 JVM 与 HTTP 指标
+
+给官方 OpenTelemetry Java Agent 配置以下环境变量，并在应用启动命令中加入 `-javaagent:/path/to/opentelemetry-javaagent.jar`。为每个在运行的实例填写实际且在租户内唯一的 `service.instance.id`。应用所用运行时和 HTTP 框架需要在 Java Agent 的插桩列表里。 [OpenTelemetry Java Agent](https://opentelemetry.io/docs/zero-code/java/agent/)
+
+```bash
+export OTEL_SERVICE_NAME=order-service
+export OTEL_RESOURCE_ATTRIBUTES=service.instance.id=order-01
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=https://apm.example.internal:4318/v1/metrics
+export OTEL_EXPORTER_OTLP_CERTIFICATE=/path/to/trusted-ca.pem
+export OTEL_EXPORTER_OTLP_METRICS_HEADERS="Authorization=Bearer%20$(cat "$MINI_OTLP_INGEST_TOKEN_FILE")"
+export OTEL_EXPORTER_OTLP_COMPRESSION=gzip
+export OTEL_METRICS_EXPORTER=otlp
+export OTEL_TRACES_EXPORTER=none
+export OTEL_LOGS_EXPORTER=none
+export OTEL_SEMCONV_STABILITY_OPT_IN=http
+```
+
+指标支持至多 4,096 点/请求、64 个属性/点和 256 个显式桶边界。凭据、请求头和原始 URL 等维度被剔除，数组属性、非有限数、ExponentialHistogram、Summary 与缺值点按部分拒绝处理。实例使用原有指标页的服务和实例选择器。HTTP 的 P95 显示桶上界，途径无穷大桶时留空。发送端通常使用 OTLP/HTTP Protobuf。gRPC 上报待实现。 [JVM 指标语义](https://opentelemetry.io/docs/specs/semconv/runtime/jvm-metrics/) · [HTTP 指标语义](https://opentelemetry.io/docs/specs/semconv/http/http-metrics/)
+
+在两个租户间均分 `MINI_HTTP_WORKERS`。该 Rust 配置分别限制每个租户同时解压解析的上报和并行发起的查询。解码槽位都在使用时，每租户最多再接纳与槽位数相等的等待请求。等待上限为 100 ms，获得槽位后才读取和解压请求体。等待席位满或超时返回 503 和 `Retry-After: 1`。状态接口的 `decode` 给出每租户槽位数 capacity、正在解码或读取的请求数 active、当前等待数 waiting、累计进入等待数 waited、因准入失败的累计拒绝数 rejected。同时检查上报的 `storageUnavailable` 和写队列的深度、占用字节和拒绝写入，判断限流发生的阶段。上调配置会增加最大并发解码内存，应按请求体上限及总预算设置。以下命令使用测试 CA 和独立数据库。
+
+```bash
+python3 scripts/check-otlp-metrics.py \
+  --binary collector-rust/target/release/mini-apm-collector \
+  --java-agent /path/to/opentelemetry-javaagent.jar \
+  --output /tmp/mini-apm-otlp-metrics --keep
+
+python3 scripts/benchmark-otlp-mixed.py \
+  --binary collector-rust/target/release/mini-apm-collector \
+  --output logs/otlp-mixed-test --seconds 120 --concurrency 16 --http-workers 16 --batch 16
+```
+
 ## Java 异常采集片段
 
 试点 Java 配置片段可放在探针目录的 `agent.conf`。采样保持全量用于核实请求口径，正式规模需要依据采集成本和采样前指标能力选择。
@@ -274,4 +328,20 @@ Caused by: java.lang.IllegalStateException
 ```text
 [mini-collector] ingest_rejected type=EVENTS status=400 reason=invalid_payload total=1
 [mini-collector] ingest_rejected type=EVENTS status=413 reason=decoded_size_limit total=1
+```
+
+
+### 大数据量查询压测
+
+Rust 内嵌 DuckDB 的 `MINI_QUERY_CONNECTIONS` 按租户设置，默认 2，允许 1 至 8，实际取值受该租户的 HTTP 查询配额限制。多个连接共享该租户的 DuckDB 实例和引擎内存预算。查询配额已满时返回 503。Quack 使用一个读会话和独立写会话。大响应的编码和网络缓冲也占用进程内存，调高读连接数前可使用下面的整天窗口测试对照 RSS。
+
+从 `mini-apm/` 运行，指定新的夹具文件与测试输出目录。生成器写入 15 万条跨服务链路、120 万个 Span 及 24 小时的 207,360 个指标点。脚本复制已关闭的夹具数据库，在本机独立端口并发查询并持续写事件，分别报告各接口 P95、混合与全天窗口吞吐、各类响应字节数、采样 RSS 峰值和写队列。对同一份夹具运行另一个版本时，添加 `--reference <基线目录>/result.json` 会在计时前逐项核对响应 SHA-256，并报告有差异的查询。
+
+```bash
+work=$(mktemp -d)
+java --class-path 'collector/target/lib/*' scripts/fixtures/QueryLoadSeed.java "$work/fixture.duckdb" collector-rust/src/schema.sql
+python3 scripts/benchmark-query-load.py --binary collector-rust/target/release/mini-apm-collector \
+  --fixture "$work/fixture.duckdb" --output "$work/mixed" --clients 32 --repeats 200
+python3 scripts/benchmark-query-load.py --binary collector-rust/target/release/mini-apm-collector \
+  --fixture "$work/fixture.duckdb" --output "$work/wide" --clients 32 --repeats 25 --wide-clients 32 --wide-requests 64
 ```

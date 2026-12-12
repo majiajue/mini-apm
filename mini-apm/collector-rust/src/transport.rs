@@ -17,6 +17,15 @@ pub struct Tls {
     managed: Option<ManagedBundle>,
 }
 
+impl Tls {
+    pub fn shared(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            managed: None,
+        }
+    }
+}
+
 struct ManagedBundle {
     current: PathBuf,
     active: PathBuf,

@@ -15,7 +15,7 @@ pub fn overview(db: Db<'_>, from: i64, to: i64, service: Option<&str>) -> Result
         ""
     };
     let trace_sql = format!(
-        "WITH windowed AS (SELECT * FROM traces WHERE start_micros BETWEEN ? AND ?{filter})"
+        "WITH windowed AS (SELECT * FROM traces WHERE span_count>0 AND start_micros BETWEEN ? AND ?{filter})"
     );
     let span_sql = format!(
         "WITH windowed AS (SELECT * FROM spans WHERE start_micros BETWEEN ? AND ?{filter})"
@@ -119,7 +119,7 @@ pub fn topology(db: Db<'_>, from: i64, to: i64) -> Result<Value> {
           requests:=count(*),errors:=count(*) FILTER(WHERE t.error),errorRate:=round(100.0*count(*) FILTER(WHERE t.error)/count(*),2),
           avgMs:=round(avg(t.duration_micros)/1000,2),p95Ms:=round(quantile_cont(t.duration_micros,0.95)/1000,2)))::VARCHAR
         FROM traces t LEFT JOIN processes p ON t.service=p.service AND t.instance=p.instance
-        WHERE t.start_micros BETWEEN ? AND ? GROUP BY t.service ORDER BY count(*) DESC
+        WHERE t.span_count>0 AND t.start_micros BETWEEN ? AND ? GROUP BY t.service ORDER BY count(*) DESC
     "#,&params)?;
     let mut nodes: BTreeMap<String, Value> = services
         .into_iter()

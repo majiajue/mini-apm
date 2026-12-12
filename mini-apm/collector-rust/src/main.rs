@@ -4,6 +4,8 @@ mod audit;
 mod auth;
 mod db;
 mod ingest;
+mod otlp;
+mod otlp_metrics;
 mod queries;
 mod redaction;
 mod transport;
@@ -28,12 +30,12 @@ use std::{
     io::Read,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use writer::Writer;
 
 type App = Arc<Collector>;
@@ -71,13 +73,73 @@ struct Intake {
     unavailable: AtomicU64,
 }
 
+// Admission happens before body collection. Only active decoders can buffer a body.
+struct DecodeGate {
+    active: Arc<Semaphore>,
+    waiting: Semaphore,
+    capacity: usize,
+    waited: AtomicU64,
+    rejected: AtomicU64,
+}
+
+impl DecodeGate {
+    fn new(capacity: usize) -> Self {
+        Self {
+            active: Arc::new(Semaphore::new(capacity)),
+            waiting: Semaphore::new(capacity),
+            capacity,
+            waited: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+        }
+    }
+
+    async fn acquire(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        if let Ok(permit) = self.active.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        let busy = || {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            ApiError::Busy
+        };
+        let _waiting = self.waiting.try_acquire().map_err(|_| busy())?;
+        self.waited.fetch_add(1, Ordering::Relaxed);
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            self.active.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| busy())?
+        .map_err(|_| busy())
+    }
+
+    fn status(&self) -> Value {
+        json!({"capacity":self.capacity, "active":self.capacity-self.active.available_permits(),
+               "waiting":self.capacity-self.waiting.available_permits(),
+               "waited":load(&self.waited), "rejected":load(&self.rejected)})
+    }
+}
+
+// A borrowed connection returns to its tenant even when a client disconnects.
+struct ReadLease {
+    session: Option<Session>,
+    idle: mpsc::Sender<Session>,
+}
+impl Drop for ReadLease {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = self.idle.try_send(session);
+        }
+    }
+}
+
 struct Collector {
     tenant: Arc<str>,
     backend: Backend,
     writer: Writer,
-    reader: Arc<Mutex<Session>>,
+    reader_rx: Mutex<mpsc::Receiver<Session>>,
+    reader_tx: mpsc::Sender<Session>,
     read_connections: Arc<AtomicU64>,
-    decode_slots: Arc<Semaphore>,
+    decode: DecodeGate,
     reads: Arc<Semaphore>,
     max_body: usize,
     started: i64,
@@ -95,13 +157,28 @@ impl Collector {
     ) -> Result<Self> {
         let (writer, reader) = Writer::start(backend.clone(), queue_bytes, queue_items)?;
         let read_connections = reader.opened.clone();
+        let connections = if backend.remote() {
+            1
+        } else {
+            setting("MINI_QUERY_CONNECTIONS", 2, 1, 8)?.min(workers)
+        };
+        let (reader_tx, reader_rx) = mpsc::channel(connections);
+        for _ in 1..connections {
+            reader_tx
+                .try_send(reader.reader()?)
+                .map_err(|_| anyhow::anyhow!("reader pool initialization failed"))?;
+        }
+        reader_tx
+            .try_send(reader)
+            .map_err(|_| anyhow::anyhow!("reader pool initialization failed"))?;
         Ok(Self {
             tenant,
             backend,
             writer,
-            reader: Arc::new(Mutex::new(reader)),
+            reader_rx: Mutex::new(reader_rx),
+            reader_tx,
             read_connections,
-            decode_slots: Arc::new(Semaphore::new(workers)),
+            decode: DecodeGate::new(workers),
             reads: Arc::new(Semaphore::new(workers)),
             max_body,
             started: now(),
@@ -113,23 +190,43 @@ impl Collector {
         &self,
         query: impl FnOnce(Db<'_>) -> Result<Option<Value>> + Send + 'static,
     ) -> Api {
+        self.read_response(move |db| Ok(query(db)?.map(|value| Json(value).into_response())))
+            .await
+    }
+
+    async fn read_response(
+        &self,
+        query: impl FnOnce(Db<'_>) -> Result<Option<Response>> + Send + 'static,
+    ) -> Api {
         let permit = self
             .reads
             .clone()
             .try_acquire_owned()
             .map_err(|_| ApiError::Busy)?;
-        let reader = self.reader.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let session = self
+            .reader_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(ApiError::Busy)?;
+        let mut lease = ReadLease {
+            session: Some(session),
+            idle: self.reader_tx.clone(),
+        };
+        tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            reader
-                .lock()
-                .map_err(|_| anyhow::anyhow!("reader stopped"))?
+            let result = lease
+                .session
+                .as_mut()
+                .expect("active reader")
                 .run(query)
+                .map_err(storage)?;
+            drop(lease);
+            result.ok_or(ApiError::Missing)
         })
         .await
         .map_err(storage)?
-        .map_err(storage)?;
-        Ok(Json(result.ok_or(ApiError::Missing)?).into_response())
     }
 }
 
@@ -179,8 +276,13 @@ async fn main() -> Result<()> {
             .nth(2)
             .unwrap_or_else(|| "data/collector-rust".into()),
     );
+    let otlp_port = setting("MINI_OTLP_PORT", 0, 0, u16::MAX as usize)? as u16;
     let tls = transport::load(port).await?;
     let auth = auth::Auth::from_env(port, tls.is_some())?;
+    ensure!(
+        otlp_port == 0 || (otlp_port != port && tls.is_some() && auth.is_some()),
+        "OTLP requires a separate port, HTTPS and authentication"
+    );
     let fallback = [Arc::<str>::from(auth::DEFAULT_TENANT)];
     let tenants = auth
         .as_ref()
@@ -224,6 +326,9 @@ async fn main() -> Result<()> {
     );
 
     let listener = transport::listen(tls.is_some(), port)?;
+    let otlp_listener = (otlp_port != 0)
+        .then(|| transport::listen(true, otlp_port))
+        .transpose()?;
     ensure!(
         listener.local_addr()?.ip().is_loopback() || (auth.is_some() && audit.is_some()),
         "non-loopback listeners require authentication and audit"
@@ -324,7 +429,20 @@ async fn main() -> Result<()> {
         },
         tenant_count,
     );
-    let result = transport::serve(listener, tls, routes).await;
+    let result = if let Some(otlp_listener) = otlp_listener {
+        let otlp_tls = tls.as_ref().map(transport::Tls::shared);
+        println!(
+            "[mini-apm-rust] OTLP/HTTP listening on {}",
+            otlp_listener.local_addr()?
+        );
+        tokio::try_join!(
+            transport::serve(listener, tls, routes),
+            transport::serve(otlp_listener, otlp_tls, otlp::router(runtime.clone()))
+        )
+        .map(|_| ())
+    } else {
+        transport::serve(listener, tls, routes).await
+    };
     for job in jobs {
         job.abort();
         let _ = job.await;
@@ -370,64 +488,32 @@ async fn intake(
 ) -> Api {
     let kind = Kind::parse(&kind).ok_or(ApiError::Missing)?;
     let result = receive(&app, kind, request).await;
-    let count = match &result {
+    observe_intake(&app, &result);
+    result
+}
+fn observe_intake(app: &App, result: &Api) {
+    let count = match result {
         Ok(_) => &app.intake.accepted,
         Err(ApiError::Bad(_)) => &app.intake.invalid,
         Err(ApiError::Limit) => &app.intake.oversized,
         Err(_) => &app.intake.unavailable,
     };
     count.fetch_add(1, Ordering::Relaxed);
-    result
 }
 async fn receive(app: &App, kind: Kind, request: Request) -> Api {
-    let permit = app
-        .decode_slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::Busy)?;
+    let permit = app.decode.acquire().await?;
     let gzip = request
         .headers()
         .get(header::CONTENT_ENCODING)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("gzip"));
     let max = app.max_body;
-    let wire_limit = if gzip { max + 131_072 } else { max };
-    let bytes = match tokio::time::timeout(
-        Duration::from_secs(10),
-        to_bytes(request.into_body(), wire_limit),
-    )
-    .await
-    {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => {
-            let mut cause = std::error::Error::source(&e);
-            while let Some(err) = cause {
-                if err.to_string() == "length limit exceeded" {
-                    return Err(ApiError::Limit);
-                }
-                cause = err.source();
-            }
-            return Err(ApiError::Bad("bad telemetry payload".into()));
-        }
-        Err(_) => return Err(ApiError::Busy),
-    };
+    let bytes = wire_body(request, gzip, max).await?;
     let (node, size) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let invalid = || ApiError::Bad("bad telemetry payload".into());
-        let mut decoded = Vec::new();
-        let body = if gzip {
-            MultiGzDecoder::new(bytes.as_ref())
-                .take(max as u64 + 1)
-                .read_to_end(&mut decoded)
-                .map_err(|_| invalid())?;
-            decoded.as_slice()
-        } else {
-            bytes.as_ref()
-        };
-        if body.len() > max {
-            return Err(ApiError::Limit);
-        }
-        let node = serde_json::from_slice(body).map_err(|_| invalid())?;
+        let body = decode_body(&bytes, gzip, max)?;
+        let node = serde_json::from_slice(&body).map_err(|_| invalid())?;
         ingest::validate(kind, &node).map_err(|_| invalid())?;
         let node = if let Kind::ApplicationErrors = kind {
             redaction::application_batch(&node)
@@ -440,6 +526,52 @@ async fn receive(app: &App, kind: Kind, request: Request) -> Api {
     .map_err(storage)??;
     app.writer.submit(kind, node, size).await.map_err(storage)?;
     Ok("ok".into_response())
+}
+async fn wire_body(
+    request: Request,
+    gzip: bool,
+    max: usize,
+) -> std::result::Result<axum::body::Bytes, ApiError> {
+    let wire_limit = if gzip { max + 131_072 } else { max };
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        to_bytes(request.into_body(), wire_limit),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(e)) => {
+            let mut cause = std::error::Error::source(&e);
+            while let Some(err) = cause {
+                if err.to_string() == "length limit exceeded" {
+                    return Err(ApiError::Limit);
+                }
+                cause = err.source();
+            }
+            Err(ApiError::Bad("bad telemetry payload".into()))
+        }
+        Err(_) => Err(ApiError::Busy),
+    }
+}
+fn decode_body(
+    bytes: &[u8],
+    gzip: bool,
+    max: usize,
+) -> std::result::Result<std::borrow::Cow<'_, [u8]>, ApiError> {
+    let body = if gzip {
+        let mut decoded = Vec::new();
+        MultiGzDecoder::new(bytes)
+            .take(max as u64 + 1)
+            .read_to_end(&mut decoded)
+            .map_err(|_| ApiError::Bad("bad telemetry payload".into()))?;
+        decoded.into()
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    };
+    if body.len() > max {
+        return Err(ApiError::Limit);
+    }
+    Ok(body)
 }
 async fn trace_list(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     let filter = queries::trace_filter(&q).map_err(bad)?;
@@ -471,8 +603,13 @@ async fn application_errors(
 }
 async fn metrics(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     let (service, filter) = queries::metrics_filter(&q).map_err(bad)?;
-    app.read(move |db| queries::metrics(db, service, filter).map(Some))
-        .await
+    app.read_response(move |db| {
+        let body = queries::metrics(db, service, filter)?;
+        Ok(Some(
+            ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        ))
+    })
+    .await
 }
 async fn events(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     let limit = queries::number(&q, "limit").ok().flatten().unwrap_or(100);
@@ -560,6 +697,7 @@ fn purge(db: Db<'_>, hours: i64) -> Result<Value> {
         ("spans", "start_micros", 1000),
         ("traces", "start_micros", 1000),
         ("metrics", "timestamp_ms", 1),
+        ("otlp_metric_points", "timestamp_ms", 1),
         ("events", "timestamp_ms", 1),
         ("request_logs", "timestamp_ms", 1),
         ("application_errors", "timestamp_ms", 1),
@@ -594,7 +732,7 @@ async fn status(Extension(app): Extension<App>) -> Api {
             "engine":"DuckDB","collector":"rust","tenant":state.tenant.as_ref(),"backend":if state.backend.remote() {"quack"} else {"embedded"},
             "file":path.and_then(|p|p.file_name()).map(|p|p.to_string_lossy()).unwrap_or("remote".into()),
             "fileSizeBytes":path.map(|p|std::fs::metadata(p).map(|m|m.len()).unwrap_or(0)),
-            "counts":queries::counts(db)?,"queueDepth":load(&stats.depth),"totalWrites":load(&stats.writes),
+            "decode":state.decode.status(),"counts":queries::counts(db)?,"queueDepth":load(&stats.depth),"totalWrites":load(&stats.writes),
             "queueDepthPeak":load(&stats.depth_peak),"queueBytesPeak":load(&stats.bytes_peak),
             "failedWrites":load(&stats.failed),"uptimeMs":now().saturating_sub(state.started),
             "queueCapacity":state.writer.limit,"writeBatchSize":state.writer.batch,"writeFlushMs":state.writer.flush,
@@ -614,4 +752,29 @@ async fn status(Extension(app): Extension<App>) -> Api {
         }
         Ok(Some(data))
     }).await
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn decode_wait_is_bounded_and_releases_capacity_on_cancel_and_timeout() {
+        let gate = DecodeGate::new(1);
+        let active = gate.acquire().await.unwrap();
+        let mut waiter = Box::pin(gate.acquire());
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("decoder should still be occupied"),
+            _ = std::future::ready(()) => {},
+        }
+        assert_eq!(gate.status()["waiting"], 1);
+        assert!(matches!(gate.acquire().await, Err(ApiError::Busy)));
+        drop(waiter);
+        assert_eq!(gate.status()["waiting"], 0);
+        assert!(matches!(gate.acquire().await, Err(ApiError::Busy)));
+        assert_eq!(gate.status()["rejected"], 2);
+        drop(active);
+        assert!(gate.acquire().await.is_ok());
+    }
 }

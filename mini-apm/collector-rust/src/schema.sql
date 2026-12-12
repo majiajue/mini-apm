@@ -2,6 +2,13 @@ CREATE TABLE IF NOT EXISTS schema_meta (id INTEGER PRIMARY KEY, schema_version I
 CREATE TABLE IF NOT EXISTS traces (trace_id VARCHAR NOT NULL, service VARCHAR NOT NULL, instance VARCHAR NOT NULL,root_span_id VARCHAR NOT NULL, root_name VARCHAR NOT NULL,start_micros BIGINT NOT NULL, duration_micros BIGINT NOT NULL,error BOOLEAN NOT NULL, span_count INTEGER NOT NULL, ingested_at_ms BIGINT NOT NULL,PRIMARY KEY (trace_id, service, instance, root_span_id));
 CREATE TABLE IF NOT EXISTS spans (trace_id VARCHAR NOT NULL, service VARCHAR NOT NULL, instance VARCHAR NOT NULL,root_span_id VARCHAR NOT NULL, span_id VARCHAR NOT NULL, parent_id VARCHAR,kind VARCHAR NOT NULL, component VARCHAR NOT NULL, name VARCHAR NOT NULL,start_micros BIGINT NOT NULL, duration_micros BIGINT NOT NULL,error BOOLEAN NOT NULL, tags_json VARCHAR NOT NULL,PRIMARY KEY (trace_id, service, instance, span_id));
 CREATE TABLE IF NOT EXISTS metrics (service VARCHAR NOT NULL, instance VARCHAR NOT NULL, language VARCHAR,timestamp_ms BIGINT NOT NULL, metric_name VARCHAR NOT NULL, metric_type VARCHAR NOT NULL,value DOUBLE NOT NULL, labels_json VARCHAR NOT NULL, labels_hash VARCHAR NOT NULL,PRIMARY KEY (service, instance, timestamp_ms, metric_name, labels_hash));
+CREATE TABLE IF NOT EXISTS otlp_metric_points (
+  service VARCHAR NOT NULL, instance VARCHAR NOT NULL, language VARCHAR,
+  timestamp_ms BIGINT NOT NULL, time_nanos BIGINT NOT NULL, metric_name VARCHAR NOT NULL,
+  metric_type VARCHAR NOT NULL, value DOUBLE, labels_json VARCHAR NOT NULL,
+  series_hash VARCHAR NOT NULL, metadata_json VARCHAR NOT NULL,
+  PRIMARY KEY (service, instance, time_nanos, metric_name, series_hash)
+);
 CREATE TABLE IF NOT EXISTS events (event_id VARCHAR PRIMARY KEY, service VARCHAR NOT NULL, instance VARCHAR NOT NULL,timestamp_ms BIGINT NOT NULL, event_type VARCHAR NOT NULL, message VARCHAR,payload_json VARCHAR NOT NULL);
 CREATE TABLE IF NOT EXISTS processes (service VARCHAR NOT NULL, instance VARCHAR NOT NULL, language VARCHAR,pid BIGINT, host VARCHAR, runtime VARCHAR, started_at_ms BIGINT,last_seen_ms BIGINT NOT NULL, payload_json VARCHAR NOT NULL,PRIMARY KEY (service, instance));
 CREATE TABLE IF NOT EXISTS migration_state (source_file VARCHAR PRIMARY KEY, committed_offset BIGINT NOT NULL,imported_count BIGINT NOT NULL, completed_at_ms BIGINT, source_fingerprint VARCHAR);
@@ -20,3 +27,4 @@ CREATE TABLE IF NOT EXISTS application_errors (
     timestamp_ms BIGINT NOT NULL, logger VARCHAR NOT NULL, message VARCHAR NOT NULL,
     PRIMARY KEY (trace_id, span_id, event_id)
 );
+CREATE INDEX IF NOT EXISTS idx_otlp_metrics_query ON otlp_metric_points(service, instance, timestamp_ms);

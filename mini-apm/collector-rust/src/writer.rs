@@ -19,8 +19,7 @@ type Action = Box<dyn FnOnce(Db<'_>) -> Result<Value> + Send>;
 
 enum Work {
     Telemetry {
-        kind: Kind,
-        node: Value,
+        items: Vec<(Kind, Value)>,
         budget: OwnedSemaphorePermit,
         reply: Reply,
     },
@@ -104,6 +103,10 @@ impl Writer {
     }
 
     pub async fn submit(&self, kind: Kind, node: Value, bytes: usize) -> Result<Value> {
+        self.submit_batch(vec![(kind, node)], bytes).await
+    }
+
+    pub async fn submit_batch(&self, items: Vec<(Kind, Value)>, bytes: usize) -> Result<Value> {
         let Ok(budget) = self.budget.clone().try_acquire_many_owned(bytes as u32) else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
             self.stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -115,8 +118,7 @@ impl Writer {
             .fetch_max(self.used_bytes() as u64, Ordering::Relaxed);
         self.enqueue(
             Work::Telemetry {
-                kind,
-                node,
+                items,
                 budget,
                 reply,
             },
@@ -197,8 +199,10 @@ fn run(mut session: Session, recv: Receiver<Work>, stats: &Stats, max: usize, fl
                     db.transaction(|db| {
                         ingest::write(
                             db,
-                            batch.iter().map(|item| match item {
-                                Work::Telemetry { kind, node, .. } => (*kind, node),
+                            batch.iter().flat_map(|item| match item {
+                                Work::Telemetry { items, .. } => {
+                                    items.iter().map(|(kind, node)| (*kind, node))
+                                }
                                 _ => unreachable!(),
                             }),
                         )

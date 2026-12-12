@@ -237,6 +237,45 @@
 - **24 小时运行中。** 03:27:48 启动 `benchmark-rotation-soak.py --seconds 86400 --rotate-after 43200 --rate-per-tenant 12 --sample-seconds 10`，使用独立端口、数据目录和本地测试 CA。两租户各两路写入、两路查询。计划于 12 月 11 日 15:27:48 发布第二张证书，12 月 12 日 03:27:48 结束后自动触发两个租户的真实 500 复验。进度在 `mini-apm/logs/rotation-7072.mwlT0F/soak-24h/progress.json`，结果与收尾日志将在对应目录生成。当前进度为运行中。
 - **正式环境前置。** 需要正式域名、证书链和受保护的私钥路径，以及集中 S3 桶、区域、预期账户和写入身份。现有 7072 以测试 CA 运行，正式证书接入与外部 WORM 桶写入、回读和保留策略验收等待目标环境配置。
 
+### 4.17 OTLP/HTTP Traces 与 Logs（2026-12-11）
+
+- **实现。** Rust Collector 可配置独立的 HTTPS OTLP/HTTP 入口。接收 Protobuf、OTLP JSON 与 gzip，复用凭据绑定租户、解压限制、队列及事务确认。支持分段 Span、关联的 HTTP 请求日志和应用 ERROR、FATAL。部分拒绝通过协议响应返回。链路和租户报告数保持不同 Trace ID 的计数语义，概览及告警把子片段和请求入口分开统计。
+- **验证。** 离线 Rust release 构建、格式检查、Clippy 和测试通过。通过 Python OpenTelemetry HTTP Exporter 1.41.1 发出实际 HTTP 500。独立控制台中，Trace ID `8f3c9cccffddc7537640aceb8f11dbe4`、Span ID `fd49bc1a83d4f905` 的请求日志、异常栈和应用 ERROR 对齐。桌面 1440 px 和移动 390 px Chrome 均通过。JSON 分片乱序和重放不增加 Span，另一租户查询为 404 且日志为空。匿名、角色越权、编码错误、部分拒绝与解压超限均核对。直接读取停机后的 DuckDB 核对落盘条数、掩码及测试密码未出现。旧协议的 Node.js → Java → Java 和 Python → Java → Java 各得到 8 个正确 Span，200、404、500、慢请求、指标和重启回读通过。四种原始 JSONL 的哈希一致，迁移样本首次各导入一行，复跑各跳过一行。
+- **短测。** 相同的 1,000 条链路、每条 8 个 Span、16 并发，HTTP gzip JSON 写入 789.89 条/秒、P95 21.92 ms、累计 314,026 B。OTLP/HTTP gzip Protobuf 写入 764.99 条/秒、P95 22.46 ms、累计 237,851 B。两组无拒绝或写入错误。本机短测用于对照编码与当前接收路径。
+- **运行边界。** 7072 与 24 小时压测进程沿用启动时的构建。独立验证进程同时监听 4318 接收与 57240 查询。接收 Metrics、gRPC 与通用日志索引待实施。
+
+### 4.18 OTLP/HTTP Metrics 与混合写入验收（2026-12-11）
+
+- **实现。** `otlp_metrics.rs` 接收标准 Gauge、Sum 和显式 Histogram。独立 OTLP/HTTPS 入口沿用上报鉴权、租户和字节限额。解码完成后释放解码配额，入队等待由写队列限额管理。`otlp_metric_points` 纳秒去重，`/api/metrics` 合并旧指标与 OTLP 指标，保留桶计数和时间性。共享控制台显示标准 JVM 堆内存、线程、CPU、HTTP 请求数、平均耗时和 P95 桶上界。
+- **标准 SDK 与界面。** `check-otlp-metrics.py --otlp-port 14318 --keep` 使用 OpenTelemetry Java Agent 2.34.0 和 JDK 21。真实 GET 返回 8 次 200、5 次 500，逐状态的请求数与查询和图表一致。桌面 1440 px、移动 390 px 的 Chrome 核对了堆内存原始字节值、每周期请求数及 P95 桶，图例和键盘交互通过。两个租户分别写入相同的指标键，互相不可见。JSON gzip 样本重放保持 3 点，同一毫秒的两个纳秒点均保留。内嵌 DuckDB 重启后 7 个快照原样回读。独立 Quack 用显式直方图验证了写入、查询和重试去重。
+- **回归。** `cargo build/test --release --locked --offline`、`cargo fmt --check`、Clippy、浏览器脚本和 Java Agent SelfTest 通过。Node.js → Java → Java 与 Python → Java → Java 旧上报各保留 8 个 Span，真实 500 的状态、访问日志、异常堆栈和脱敏 ERROR 对齐。JSONL 四种样本首次各导入一条，复跑各跳过一条，原文件与样本 SHA-256 复核一致。单租户测试的 Quack 回执在 `mini-apm/logs/otlp-quack-h866de9p/result.json`。
+- **混合负载。** `benchmark-otlp-mixed.py --seconds 120 --concurrency 16 --http-workers 16 --batch 16`。120.039 秒内，208,000 Span、208,000 应用日志、221,000 指标点，合计 5,306.61 条/秒。上报 P95 整体 67.13 ms，分信号为 67.11、67.07、67.24 ms。39,000 个批次全部确认，两租户实存数准确。两租户队列峰值均为 9 批和 44,245 B，结束后清零，写入拒绝和回滚均为 0。Collector 采样 RSS 峰值 485.72 MiB。回执在 `mini-apm/logs/otlp-mixed-072549/mixed.json`。
+- **容量边界。** 原实现会持有解码配额直到事务确认，默认 8 个全局配额两租户各 4 个。缩小持有范围后保留默认值，在同样的 16 写并发下做 20 秒对照仍出现 90 次 503，写队列零拒绝且成功批次全部落库。记录在 `mini-apm/logs/otlp-mixed-default-072804/mixed.json`。本次 120 秒验收采用 16 个全局解码配额。
+- **运行。** 独立演示实例在 14318 接收、59302 提供控制台，证书由本地测试 CA 签发。真实 JVM 查询、链路日志回归和重启回读回执在 `mini-apm/logs/otlp-metrics-072101/metrics-result.json`。7072 当前运行版本及 24 小时轮换任务按原部署继续运行。ExponentialHistogram、Summary 和 gRPC 待支持。
+
+
+### 4.19 默认解码配额的突发上报与换证复测（2026-12-12）
+
+- Rust Collector 的旧协议和 OTLP 上报共用每租户的有界等待。默认两个租户各有 4 个解码槽位，另有 4 个等待席位。获得槽位后才收取请求体，等待超过 100 ms 或席位已满时返回 503。状态接口在 `decode` 中报告活跃、等待和拒绝数。实现见 `collector-rust/src/main.rs`、`otlp.rs`，压测脚本同时保存解码和写队列计数。
+- 使用 `benchmark-otlp-mixed.py --seconds 120 --concurrency 16 --http-workers 8 --batch 16` 测得 41,817 个批次，683,011 条记录全部落库。5,685.92 条/秒，上报 P95 59.19 ms，采样 RSS 峰值 486.89 MiB。默认租户与 tenant-b 分别有 3,866 和 3,305 次短暂等待，拒绝均为零，写队列峰值为 8 和 9 批，结束后均清空。回执在 `mini-apm/logs/decode-default-20261212-133731/mixed.json`。4.18 的默认配额对照在 20 秒内有 90 次 503，两轮持续时间不同。
+- 执行 `cargo fmt --check`、离线 release 构建、单测与 Clippy。专门覆盖等待席位已满、超时、取消和容量回收。`check-otlp.py` 复验了 SDK 真实 500、脱敏及租户隔离。7072 恢复监听，4318 提供 OTLP/HTTPS。两个 Spring Boot 实例各发一次真实 500，核对状态、请求日志、异常栈、应用 ERROR 及另一租户不可见。回执在 `mini-apm/logs/rotation-retest-0vlf9srf/pre-soak-500s.json`。
+- 旧 24 小时运行的最后进度停在 17,954.75 秒，进程已退出，缺少换证与完成回执。保留原目录。新一轮 `benchmark-rotation-soak.py --seconds 86400 --rotate-after 43200` 已在独立双租户实例使用测试 CA 启动，12 月 13 日 01:38:41 计划轮换，13:38:41 计划结束并复验 7072 的真实 500。结果待运行完成，进度文件为 `mini-apm/logs/rotation-retest-0vlf9srf/soak-24h/progress.json`。
+
+### 4.20 大数据量并发查询（2026-12-12）
+
+- Rust Collector 的 `main.rs` 将内嵌 DuckDB 查询改为按租户复用读连接，默认 2 条，可通过 `MINI_QUERY_CONNECTIONS` 配置。`queries.rs` 在链路列表中先按根片段、筛选条件和游标选页，再计算页内链路的统计；候选不足时扩大到完整筛选范围。大窗口指标响应逐快照编码。接口格式和数据表结构兼容。
+- 通过 `scripts/fixtures/QueryLoadSeed.java` 生成 150,000 条链路、300,000 个片段、1,200,000 个 Span 和 207,360 个指标点。优化前后各使用同一份已关闭数据库的副本。压测配置为本机单租户 HTTP、32 个查询席位、DuckDB 4 线程、引擎预算 768 MB，客户端持续写入事件，每 250 ms 采样 Collector RSS。
+- `benchmark-query-load.py --clients 32 --repeats 200` 的三种查询各 200 次。基线与最终构建的吞吐为 37.89 与 144.91 请求/秒。链路列表 P95 为 899.40 与 295.66 ms，链路详情 894.47 与 276.56 ms，1 小时指标 850.86 与 294.59 ms。随后两客户端查询 24 小时指标 12 次，P95 为 378.14 与 209.31 ms。整轮进程 RSS 峰值 1143.50 与 608.25 MiB。新版有 62 个并行写入的事件，均核对落库，队列峰值 1、结束 0、失败 0。
+- `--clients 32 --repeats 25 --wide-clients 32 --wide-requests 64` 单独施压全天原始指标查询。每次返回 8640 个快照、207,360 个点。64 次均成功。P95 从 5291.82 降至 2523.03 ms，两轮进程采样 RSS 峰值为 1507.12 和 662.88 MiB。新版的 71 次事件写入全部落库，写队列峰值 1，结束 0。前后 11 组响应的 SHA-256 一致，包含游标、稀疏错误、参与服务、关键词、空结果、时长及末页。回执见 `mini-apm/logs/query-ab.Ss7768/comparison.json`。
+- 构建与回归通过：离线 release 构建、5 个 Rust 单测、Clippy 和 fmt。多片段真根与并列时间戳翻页有专门回归。隔离 HTTPS 实例上 Node/Python 各经两级 Java 服务采到 8 个 Span，500 状态、重复写入、重启恢复与租户隔离通过。标准 OTLP 真实 500 的请求日志、脱敏 ERROR 和异常与链路一致。历史 JVM 指标接口响应 7 个快照、243 个点和保存的 JSON 内容逐项相同。回执见 `logs/query-regress.AIPxeP/result.log`、`logs/query-otlp.Bb5bZQ/run/result.json`、`logs/query-ab.Ss7768/jvm-replay/result.json`（相对主工程）。本次性能数据来自内嵌 DuckDB 短时测试。千万级数据、Quack 并发查询、生产 TLS/审计开销和长时间查询容量待测。本轮未替换 7072。
+
+### 4.21 全天指标查询编码与发布前复验（2026-12-12）
+
+- Rust 指标接口在 `collector-rust/src/queries.rs` 使用固定字段反序列化快照和指标点。普通字符串借用数据库返回的行文本，标签与 OTLP 元数据仍可嵌套。新增回归覆盖转义字符、缺省语言、空直方图数值和超过 JavaScript 安全整数的桶计数字符串。
+- 使用 4.20 的同一份夹具，对上一轮最终二进制和本轮选定实现各执行三次 `benchmark-query-load.py --clients 32 --repeats 200 --wide-clients 32 --wide-requests 64`。每轮持续写入事件并发出 600 个混合查询及 64 个全天查询，每个全天响应有 207,360 个原始点，13,538,949 字节。三轮各自 P95 的中位数，全天窗口从 2333.24 降至 1671.20 ms，列表从 216.30 降至 210.03 ms，详情从 203.79 降至 197.14 ms，1 小时指标从 207.35 降至 202.49 ms。混合吞吐中位数从 165.21 升至 171.58 请求/秒。每轮 RSS 峰值的中位数从 629.17 升至 673.06 MiB，新版三轮观察到的最大值为 682.72 MiB。新版 280 次并行写入均核对落库，各轮队列峰值 1、结束 0、写失败 0。
+- 新旧 11 类响应摘要完全相同。压测脚本增加 `--reference`、全天查询吞吐及响应字节数。候选的 SQL 数组编码及缩短内部字段名的实现均测到超过 1 GiB 的 RSS 峰值，最终选用保留原 SQL 的固定字段编码。对照回执位于主工程 `logs/query-encode.mTTgLa/verified-comparison.json`。
+- 执行离线 release 构建、6 个 Rust 单测、fmt、Clippy 全目标检查。隔离 HTTPS 双租户验证标准指标写入、重试去重与查询隔离；实际 HTTP 500 的请求日志、异常和脱敏应用 ERROR 与 Trace/Span 对齐。复制历史 JVM 测试库回读 7 个快照、243 个指标点，与保存的响应一致。回执位于 `logs/query-encode.mTTgLa/selected/`。查询容量测量为内嵌 DuckDB 本机 HTTP 短测，7072 继续运行原版本。
+
 ## 5. M9 已确定的边界
 
 - 默认由 Collector 内嵌 DuckDB，文件为 `mini-apm/data/mini-apm.duckdb`。显式配置 Quack 时启动独立 DuckDB 存储进程。
