@@ -1,34 +1,78 @@
 # mini-apm · 自托管 APM 与分布式链路追踪
 
-mini-apm 是一个开源的应用性能监控（APM）工具。遇到一次 HTTP 500，可以从请求找到跨服务调用链，再按 Trace ID 和 Span ID 对照请求日志、异常堆栈和应用 ERROR 日志。项目提供 Java、Node.js 和 Python 探针，采集数据默认保存在收集端的内嵌 DuckDB 中。
+**简体中文** · [English](README.en.md) · [本地演示](#本地演示) · [OpenTelemetry 接入](docs/production-ingest.md#otlphttp-接入) · [并发压测](#duckdb-并发查询实测)
 
-mini-apm is a self-hosted application performance monitoring (APM) tool for Java, Node.js and Python. Its Rust collector accepts OpenTelemetry traces, logs and metrics over OTLP/HTTP. Explore distributed traces, correlate application errors with request logs, and inspect JVM and HTTP metrics in the web console.
+mini-apm 是面向 **Java、Node.js 和 Python** 的开源应用性能监控工具。一次请求经过多个服务时，可以在同一条时间轴上看清 HTTP 和 SQL 各耗时多久。数据默认写入收集端内嵌的 **DuckDB**，本地演示无需单独部署数据库。
 
-## 在本地追踪一次请求
+[Self-hosted APM for Java, Node.js and Python](README.en.md) with distributed tracing, log correlation and OpenTelemetry metrics. The Rust collector accepts OTLP/HTTP and stores telemetry in DuckDB.
 
-完整演示使用 Bash、JDK 17+ 和 Maven。构建脚本从本地 Maven 缓存读取依赖和插件；跨语言演示还需要 Node.js 或 Python 3。从仓库根目录运行：
+![Node.js 调用 Spring Boot 订单和库存服务，时间轴展示 3 个服务、8 个 Span 的 HTTP 和 JDBC 耗时](docs/images/distributed-trace-zh.png)
+
+上图是一次真实演示请求。总耗时 **26.9 ms**，其中调用库存服务用了 **21.6 ms**。展开库存服务可以看到两次 JDBC 调用，分别耗时 436 μs 和 1.08 ms。排查这次延迟，可以先看库存服务内 SQL 以外的处理。
+
+## 本地演示
+
+准备 Bash、JDK 17+、Maven 和 curl。构建脚本离线运行，需要本地 Maven 仓库已缓存项目依赖和插件。跨语言示例可选装 Node.js 或 Python 3。请在隔离的开发环境运行，确保 7070 和 8081–8084 端口空闲，停止脚本按端口结束进程。
 
 ```bash
-cd mini-apm
-bash scripts/build.sh
+git clone https://github.com/majiajue/mini-apm.git
+cd mini-apm/mini-apm
+MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh
 bash scripts/start-all.sh
-
-curl -i 'http://127.0.0.1:8081/api/orders/1?fail=1'
+curl -i 'http://127.0.0.1:8081/api/orders/1?fail=true'
 ```
 
-请求应返回 HTTP 500。打开本机 `http://127.0.0.1:7070/`，在链路列表中找到 `demo-order` 的失败请求，进入详情查看 HTTP 状态码和异常栈。再访问 `http://127.0.0.1:8083/api/node`，可以跟踪 Node.js → Java 订单服务 → Java 库存服务的调用。体验结束后，在同一目录运行 `bash scripts/stop-all.sh`。[构建与运行指南](mini-apm/README.md)
+**预期返回 HTTP 500。** 等待几秒让探针上报，打开[本地调用链列表](http://127.0.0.1:7070/#traces)，选择 `demo-order` 的失败请求，在「错误」中查看 `IllegalStateException`。这次请求完成了订单查询，随后抛出异常，尚未调用库存服务。
 
-## 接入自己的应用
+<details>
+<summary>查看 Spring Boot 异常堆栈截图</summary>
 
-| 想解决的问题 | 项目入口 |
+![订单请求返回 HTTP 500，调用树显示已执行的 SQL，右侧显示 ServletException 及其原因](docs/images/spring-boot-error-zh.png)
+
+</details>
+
+```bash
+curl http://127.0.0.1:8083/api/node  # Node.js → 订单 → 库存
+curl http://127.0.0.1:8084/api/py    # Python → 订单 → 库存
+```
+
+在列表中打开任一成功请求，查看 3 个服务和 8 个 Span。体验结束后在同一目录执行 `bash scripts/stop-all.sh`。[构建、自测与探针配置](mini-apm/README.md)
+
+## 选择收集端
+
+| 使用场景 | 入口 | 可查看的内容 |
+| --- | --- | --- |
+| 本地运行示例 | [Java Collector · 7070](mini-apm/README.md#快速开始) | 调用链、异常堆栈、JVM 指标、进程 |
+| 在团队环境试用 | [Rust Collector · HTTPS 7072](docs/production-ingest.md#rust-collector-试点) | 租户隔离、访问审计、慢 SQL、基础设施与告警 |
+| 已有 OpenTelemetry SDK | [Rust Collector · 可选 HTTPS 4318](docs/production-ingest.md#otlphttp-接入) | OTLP/HTTP 链路、关联日志、指标，支持 Protobuf、JSON 和 gzip |
+
+要在 7072 的链路详情中同时看到请求日志和应用 ERROR，先接入 [Tomcat 访问日志](docs/production-ingest.md#将-tomcat-请求日志接入-7072)和[应用错误日志](docs/production-ingest.md#将应用-error-日志接入-7072)。收集端按 Trace ID 和 Span ID 关联。OTLP 日志同样需要关联标识和时间戳。
+
+## 从故障找到对应的指标
+
+| 排查问题 | 接入与操作 |
 | --- | --- |
-| 查看 Spring Boot 的 HTTP 和 JDBC 调用，或跟踪 Node.js、Python 到 Java 的跨服务请求 | [Java、Node.js、Python 探针与演示](mini-apm/README.md#快速开始) |
-| 已有 OpenTelemetry SDK，想将链路、关联日志和指标写入 DuckDB | [Rust Collector 的 OTLP/HTTP 接入，支持 Protobuf、JSON 和 gzip](docs/production-ingest.md#otlphttp-接入) |
-| 对照 JVM 堆内存、线程和 HTTP 请求量，查看请求耗时分布 | [上报 JVM 与 HTTP 指标](docs/production-ingest.md#从-java-上报-jvm-与-http-指标) |
-| 在一次失败请求的链路详情中对照访问日志和脱敏后的应用错误 | [Tomcat 请求日志](docs/production-ingest.md#将-tomcat-请求日志接入-7072) · [应用 ERROR 日志](docs/production-ingest.md#将应用-error-日志接入-7072) |
-| 部署启用 HTTPS、租户隔离和审计的 7072 收集端，测量并发查询的 P95 和内存峰值 | [Rust Collector 部署](docs/production-ingest.md#rust-collector-试点) · [DuckDB 并发查询压测](docs/production-ingest.md#大数据量查询压测) |
+| Node.js Fetch 或 FastAPI 调用下游后，链路在哪里断开？ | [Fetch、ASGI 和 HTTPX](docs/production-ingest.md#nodejs-fetch-与-python-asgi) |
+| 接口变慢时，时间花在等连接还是执行 SQL？ | [HikariCP 连接池](docs/production-ingest.md#hikaricp-连接池监控) · [慢 SQL 指纹与 P95](docs/production-ingest.md#慢-sql-与链路定位) · [MySQL 和 PostgreSQL 告警](mini-apm/deploy/infra/README.md#database-alerts) |
+| 应用的堆内存、线程数和请求延迟是否同时升高？ | [JVM 与 HTTP 指标](docs/production-ingest.md#从-java-上报-jvm-与-http-指标) · [Linux 进程关联](mini-apm/deploy/infra/README.md#linux-process-metrics) |
+| 哪台主机或哪个 Kubernetes Pod 处理了这次请求？ | [主机、Pod 和 NGINX 采集配置](mini-apm/deploy/infra/README.md) · [磁盘和网络 I/O](mini-apm/deploy/infra/README.md#host-io) · [采集源状态](mini-apm/deploy/infra/README.md#host-data-sources) |
+| Kafka 消费积压、Redis 命中率下降，还是监控数据停报？ | [Kafka 消费组](mini-apm/deploy/infra/README.md#kafka-consumer-lag) · [Redis 告警](mini-apm/deploy/infra/README.md#redis-alerts) · [停报检测](mini-apm/deploy/infra/README.md#missing-metrics) |
+| 告警应该通知谁，维护窗口怎么处理？ | [分流与静默](mini-apm/deploy/infra/README.md#alert-routing-and-silences) · [值班排班](mini-apm/deploy/infra/README.md#on-call-rotations) · [未确认告警升级](mini-apm/deploy/infra/README.md#escalation-for-unacknowledged-alerts) |
 
-架构、接口和已完成的端到端验证记录在[总体设计](docs/design.md)和[验收进度](docs/progress.md)。
+## DuckDB 并发查询实测
+
+在本机 Rust Collector 中装载 **15 万条链路、120 万个 Span 和 207,360 个指标点**。32 个客户端在持续写入事件时查询不同时间窗。两轮均未合并相同请求。
+
+| 指标 | 第一次 | 第二次 |
+| --- | ---: | ---: |
+| 链路列表、详情和 1 小时指标混合查询 | 219.01 次/秒 | 218.65 次/秒 |
+| 链路列表 P95 | 156.77 ms | 153.79 ms |
+| 单独查询 24 小时指标 P95 | 1.55 s | 1.57 s |
+| 收集端 RSS 采样峰值 | 599.80 MiB | 659.48 MiB |
+
+以上是单机回环测试，生产容量取决于硬件、并发和查询范围。[复现压测](docs/production-ingest.md#大数据量查询压测) · [验收记录](docs/progress.md#454-滑动时间窗查询离线部署与长测中断核验) · [探针与收集端内存隔离](docs/agent-collector-memory.md) · [架构设计](docs/design.md) · [与 Apache SkyWalking 的功能对比](docs/commercial-roadmap.md#apache-skywalking-1110-专项对比)
+
+遇到接入问题或慢查询，欢迎[提交 Issue](https://github.com/majiajue/mini-apm/issues/new)，附上运行环境、版本、脱敏后的复现步骤和预期结果。
 
 ## 开源与商业授权
 
