@@ -77,7 +77,14 @@ impl Audit {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce)
             .map_err(|_| anyhow::anyhow!("audit random source unavailable"))?;
-        Self::start(hex::encode(nonce), move |line, sync| {
+        Self::start(hex::encode(nonce), move |line, sync, timing| {
+            if let Some(t) = timing {
+                t.audit_append.measure(|| file.write_all(line))?;
+                if sync {
+                    t.audit_sync.measure(|| file.sync_data())?;
+                }
+                return Ok(());
+            }
             file.write_all(line)?;
             if sync {
                 file.sync_data()?;
@@ -90,7 +97,7 @@ impl Audit {
     // blocking threads. The worker owns each accepted entry even if HTTP closes.
     fn start(
         id_prefix: String,
-        mut write: impl FnMut(&[u8], bool) -> std::io::Result<()> + Send + 'static,
+        mut write: impl FnMut(&[u8], bool, Option<&Timings>) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self> {
         let (sink, queue) = mpsc::sync_channel::<Entry>(CAPACITY);
         let failed = Arc::new(AtomicBool::new(false));
@@ -98,20 +105,54 @@ impl Audit {
         let worker = std::thread::Builder::new()
             .name("mini-apm-audit".into())
             .spawn(move || {
-                for entry in queue {
-                    let result = if let Some(t) = entry.timing {
-                        t.audit_wait.record(entry.queued.elapsed());
-                        t.audit_write.measure(|| write(&entry.line, entry.sync))
+                // Drain only ready records. Never add a batching timer or delay a
+                // management durability barrier to wait for another request.
+                let mut group = Vec::with_capacity(32);
+                let mut bytes = Vec::with_capacity(8192);
+                let mut pending = None;
+                while let Some(first) = pending.take().or_else(|| queue.recv().ok()) {
+                    group.push(first);
+                    while group.len() < 32 && !group[0].sync {
+                        let Ok(next) = queue.try_recv() else { break };
+                        // Never make an earlier read wait for a later sync, or
+                        // charge another tenant for this physical file write.
+                        if next.sync
+                            || !matches!((&group[0].timing,&next.timing),
+                            (Some(a),Some(b)) if Arc::ptr_eq(a,b))
+                        {
+                            pending = Some(next);
+                            break;
+                        }
+                        group.push(next);
+                    }
+                    let first = &group[0];
+                    let line = if group.len() == 1 {
+                        &first.line
                     } else {
-                        write(&entry.line, entry.sync)
+                        bytes.clear();
+                        for entry in &group {
+                            bytes.extend_from_slice(&entry.line);
+                        }
+                        &bytes
                     };
+                    let began = Instant::now();
+                    let result = write(line, first.sync, first.timing.as_deref());
+                    let elapsed = began.elapsed();
+                    for entry in &group {
+                        if let Some(t) = &entry.timing {
+                            t.audit_wait.record(began.duration_since(entry.queued));
+                            t.audit_write.record(elapsed);
+                        }
+                    }
                     if result.is_err() {
                         failure.store(true, Ordering::Release);
                         eprintln!("audit_write_failed");
                         // Dropping the receiver also fails every queued acknowledgement.
                         break;
                     }
-                    let _ = entry.done.send(());
+                    for entry in group.drain(..) {
+                        let _ = entry.done.send(());
+                    }
                 }
             })?;
         Ok(Self {
@@ -228,6 +269,67 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn ready_queries_share_writes_without_crossing_tenants_or_barriers() -> Result<()> {
+        let (started, ready) = oneshot::channel();
+        let mut started = Some(started);
+        let (release, wait) = mpsc::channel();
+        let (writes, records) = mpsc::channel();
+        let audit = Audit::start("batch".into(), move |bytes, sync, _| {
+            writes.send((bytes.to_vec(), sync)).unwrap();
+            if let Some(tx) = started.take() {
+                tx.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(())
+        })?;
+        let a = Arc::new(Timings::default());
+        let b = Arc::new(Timings::default());
+        let send = |line: &str, sync, timing: &Arc<Timings>| {
+            let (done, acked) = oneshot::channel();
+            audit
+                .sink
+                .as_ref()
+                .unwrap()
+                .try_send(Entry {
+                    queued: Instant::now(),
+                    line: line.as_bytes().to_vec(),
+                    sync,
+                    timing: Some(timing.clone()),
+                    done,
+                })
+                .unwrap();
+            acked
+        };
+        let first = send("start\n", true, &a);
+        ready.await?;
+        let entries = [
+            send("a\n", false, &a),
+            send("b\n", false, &a),
+            send("c\n", false, &b),
+            send("intent\n", true, &b),
+            send("end\n", false, &b),
+        ];
+        release.send(())?;
+        first.await?;
+        for entry in entries {
+            entry.await?;
+        }
+        assert_eq!(
+            records.try_iter().collect::<Vec<_>>(),
+            [
+                (b"start\n".to_vec(), true),
+                (b"a\nb\n".to_vec(), false),
+                (b"c\n".to_vec(), false),
+                (b"intent\n".to_vec(), true),
+                (b"end\n".to_vec(), false)
+            ]
+        );
+        assert_eq!(a.audit_write.status()["count"], 3);
+        assert_eq!(b.audit_write.status()["count"], 3);
+        Ok(())
+    }
+
     #[test]
     fn blocked_audit_does_not_occupy_the_only_blocking_thread() -> Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -239,7 +341,7 @@ mod tests {
             let mut started = Some(started);
             let (release, wait) = mpsc::channel();
             let timing = Arc::new(Timings::default());
-            let audit = Arc::new(Audit::start("test".into(), move |line, sync| {
+            let audit = Arc::new(Audit::start("test".into(), move |line, sync, _| {
                 assert!(line.ends_with(b"\n"));
                 if let Some(tx) = started.take() {
                     assert!(sync);
@@ -282,7 +384,7 @@ mod tests {
         let (release, wait) = mpsc::channel();
         let (started, ready) = oneshot::channel();
         let mut started = Some(started);
-        let audit = Audit::start("test".into(), move |_, _| {
+        let audit = Audit::start("test".into(), move |_, _, _| {
             started.take().unwrap().send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
             Err(std::io::Error::other("simulated disk failure"))

@@ -18,6 +18,8 @@ struct Sample {
     max_us: u64,
     max_at_ms: i64,
     slow: u64,
+    stalls: u64,
+    last_stall_ms: i64,
     last_slow_at_ms: i64,
 }
 
@@ -39,16 +41,25 @@ impl Timing {
             sample.max_us = us;
             sample.max_at_ms = crate::now();
         }
+        if us >= 20_000 {
+            sample.stalls += 1;
+            sample.last_stall_ms = crate::now();
+        }
         if us >= SLOW_US {
             sample.slow += 1;
             sample.last_slow_at_ms = crate::now();
         }
     }
 
+    pub fn recently_stalled(&self) -> bool {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.last_stall_ms > 0 && (0..120).contains(&(crate::now() - s.last_stall_ms))
+    }
+
     pub fn status(&self) -> Value {
         let s = *self.0.lock().unwrap_or_else(|e| e.into_inner());
         json!({"count":s.count,"totalUs":s.total_us, "lastUs":s.last_us, "maxUs":s.max_us,
-               "maxAtMs":s.max_at_ms, "slowCount":s.slow, "lastSlowAtMs":s.last_slow_at_ms})
+               "maxAtMs":s.max_at_ms,"over20ms":s.stalls,"lastStallMs":s.last_stall_ms, "slowCount":s.slow, "lastSlowAtMs":s.last_slow_at_ms})
     }
 }
 
@@ -60,6 +71,8 @@ pub struct Timings {
     pub query_run: Timing,
     pub audit_wait: Timing,
     pub audit_write: Timing,
+    pub audit_append: Timing,
+    pub audit_sync: Timing,
 }
 
 impl Timings {
@@ -67,7 +80,8 @@ impl Timings {
         json!({"slowThresholdUs":SLOW_US,
             "writeRows":self.write_rows.status(), "commit":self.commit.status(),
             "queryWait":self.query_wait.status(), "queryRun":self.query_run.status(),
-            "auditWait":self.audit_wait.status(), "auditWrite":self.audit_write.status()})
+            "auditWait":self.audit_wait.status(), "auditWrite":self.audit_write.status(),
+            "auditAppend":self.audit_append.status(), "auditSync":self.audit_sync.status()})
     }
 }
 

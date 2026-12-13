@@ -156,12 +156,79 @@ def periodic(client, tokens, end):
     return result
 
 
+def cross_service(client, tokens, end):
+    """Three real service fragments per trace plus an unrelated simultaneous slow service."""
+    read, ingest = (tokens["default"][role] for role in ("query", "ingest"))
+    services = ("gateway", "checkout", "inventory")
+    # Four fragments per request, 16 requests per batch. Span IDs intentionally
+    # repeat on other traces to exercise the full (trace ID, parent ID) join.
+    for m in range(15):
+        for part in range(2):
+            batch = []
+            for i in range(part*16, (part+1)*16):
+                tid = f"{1+m*32+i:032x}"
+                stamp = (end-(15-m)*MINUTE+i*1000)*1000
+                bad = m == 14 and i < 8
+                for j, service in enumerate((*services, "unrelated")):
+                    root = f"{2*j+1:016x}"
+                    duration = (140000 if m == 14 else 40000) - 6000*j + i
+                    entry = dict(spanId=root, kind="ENTRY", component="http-server",
+                                 name="GET /stock", startMicros=stamp+2000*j,
+                                 durationMicros=duration, error=bad, tags={})
+                    if j:
+                        entry["parentId"] = f"{2*j:016x}" if j < 3 else "0000000000000002"
+                    spans = [entry]
+                    if j < 2:
+                        spans.append(dict(spanId=f"{2*j+2:016x}", parentId=root, kind="EXIT",
+                                          component="http-client", name="GET /stock",
+                                          startMicros=entry["startMicros"]+1000,
+                                          durationMicros=duration-3000, error=bad, tags={}))
+                    batch.append(dict(service=service, instance=service+"-1", rootSpanId=root,
+                                      traceId=tid if j < 3 else "f"+tid[1:], spans=spans))
+            call(client, ingest, "/v1/traces", batch)
+    # A retry must not double the sample count.
+    call(client, ingest, "/v1/traces", batch)
+    for j, service in enumerate(services):
+        path = f"/api/anomalies?service={service}&view=evidence&endMs={end}"
+        evidence = call(client, read, path)
+        assert not call(client, tokens["tenant-b"]["query"], path)["causes"]
+        children = [c for c in evidence["causes"] if c["kind"] == "downstream"]
+        assert [c["label"] for c in children] == list(services[j+1:j+2])
+        if not children:
+            continue
+        cause = children[0]
+        assert cause["samples"] == 32 and cause["history"] == 320
+        assert cause["errorRate"] == 25 and cause["previousRate"] == 0
+        assert abs(cause["meanMs"]-cause["previousMs"]-100) < 1e-6
+        sample = cause["sample"]
+        tid, sid = sample["traceId"], sample["spanId"]
+        trace = call(client, read, "/api/traces/"+tid)["spans"]
+        assert len(trace) == 5
+        child = next(s for s in trace if s["spanId"] == sid)
+        assert child["service"] == services[j+1] and child["kind"] == "ENTRY"
+        assert any(s["spanId"] == child["parentId"] and s["service"] == service
+                   and s["kind"] == "EXIT" for s in trace)
+        row = dict(eventId=f"{j+1:064x}", traceId=tid, spanId=sid, level="ERROR",
+                   service=sample["service"], instance=sample["instance"], logger="test.stock",
+                   timestamp=end-50000, message="Stock lookup timeout")
+        call(client, ingest, "/v1/application-logs", {"entries": [row]})
+        logs = call(client, read, "/api/logs/search", dict(kind="application", service=sample["service"],
+                    traceId=tid, fromMs=end-MINUTE, toMs=end-1))
+        assert [r["spanId"] for r in logs["logs"]] == [sid]
+    return dict(anchorMs=end, services=services, traces=480)
+
+
 def exercise(args):
     args.otlp_port = port()
     with helpers["collector"](args) as (proc, https, connect, _, tokens), closing(connect()) as c:
         user = tokens["default"]
         read, admin, ingest = (user[k] for k in ("query", "admin", "ingest"))
         end = int(time.time()//60)*MINUTE
+        if args.cross_service:
+            result = cross_service(c, tokens, end)
+            (args.output/"cross.json").write_text(json.dumps(result, indent=2))
+            print("PASS cross-service edges, isolation, retries and application logs", result)
+            return
         if args.periodic:
             result = periodic(c, user, end)
             print("scheduled peak", result, flush=True)
@@ -237,6 +304,8 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--seed", type=int, default=713)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cross-service", action="store_true",
+                      help="verify downstream ranking, sample traces and application logs")
     mode.add_argument("--periodic", action="store_true",
                       help="score a recurring daily peak with an injected three-minute incident")
     mode.add_argument("--mild", action="store_true",

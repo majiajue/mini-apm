@@ -250,7 +250,7 @@ def exercise(args, proc, connect, tokens, out):
                 for r in near["logs"] + warm["logs"]
             ]
             print("PASS cross-tier search, cursor, context and isolation", flush=True)
-        events = (out / "audit.jsonl").read_text()
+        events = args.audit_file.read_text()
         assert params["q"] not in events
         event = next(
             e for e in map(json.loads, events.splitlines()) if e["requestId"] == audit_id
@@ -305,7 +305,7 @@ def exercise(args, proc, connect, tokens, out):
         with closing(connect()) as client:
             for day in (3, 2, 1, 0):
                 anchor = start_minute - 1440 * day
-                populate(client, anchor - 45, anchor + (0 if day == 0 else 6))
+                populate(client, anchor - 45, anchor + (0 if day == 0 else args.fixed_seconds//60 + 3))
             for metric in suite["METRICS"]:
                 call(client, "/api/alerts/rules", suite["rule"]("checkout", metric), role="admin")
 
@@ -335,6 +335,9 @@ def exercise(args, proc, connect, tokens, out):
                             assert data["slowSql"] and data["traces"]
                     ai_times[kind].append((time.perf_counter() - start) * 1000)
 
+    if args.fixed_seconds:
+        with closing(connect()) as client:
+            prior = json.loads(call(client, "/api/system/status?light=true")[1])["storageTiming"]
     trace_samples.clear()
     done = threading.Event()
     starts, completions = [], []
@@ -719,6 +722,14 @@ def exercise(args, proc, connect, tokens, out):
                     rollingHits=state["emptyLogRanges"]["pageCache"].get("rollingHits", 0)
                         - initial_cache.get("rollingHits", 0),
                     storageTiming=state["storageTiming"])
+                # Process-lifetime maxima can come from initialization. Record
+                # counts separately for the concurrent read/write interval.
+                result["fixed"]["auditSeparateDevice"] = args.audit_file.stat().st_dev != out.stat().st_dev
+                result["fixed"]["phaseTiming"] = {
+                    k: {field: sample[field]-prior[k][field] for field in ("count", "totalUs", "over20ms")
+                        if field in sample}
+                    for k, sample in state["storageTiming"].items() if isinstance(sample, dict)
+                }
                 result["intervals"] = []
                 for sec in range(0, fixed, 60):
                     lo = wall[0] + sec * 1000
@@ -881,6 +892,7 @@ def main():
                         help="Require sampled Collector RSS at startup and under load below this value")
     parser.add_argument("--aiops", action="store_true",
                         help="add daily history, two adaptive rules, report and evidence queries")
+    parser.add_argument("--audit-dir", type=Path, help="New private directory for isolated audit I/O")
     args = parser.parse_args()
     if args.aiops and not args.fixed_seconds:
         parser.error("--aiops needs --fixed-seconds")
@@ -937,6 +949,9 @@ def main():
         parser.error("invalid clients or rounds")
     out = args.output.resolve()
     out.mkdir(mode=0o700)
+    if args.audit_dir:
+        args.audit_dir.mkdir(mode=0o700)
+    args.audit_file = (args.audit_dir or out).resolve() / "audit.jsonl"
     if Path(str(args.fixture) + ".wal").exists():
         raise RuntimeError("fixture writer must be closed")
     target = out / "mini-apm.duckdb"
@@ -959,7 +974,7 @@ def main():
         MINI_TENANT_CONFIG=str(out / "tenants.json"),
         MINI_TLS_CERT_FILE=str(tls / "server.pem"),
         MINI_TLS_KEY_FILE=str(tls / "server.key"),
-        MINI_AUDIT_LOG=str(out / "audit.jsonl"),
+        MINI_AUDIT_LOG=str(args.audit_file),
         MINI_BIND_ADDRESS="127.0.0.1",
         MINI_HTTP_WORKERS=str(2 * args.clients) if expanded else "16",
         MINI_DUCKDB_MEMORY_MB=str(args.duckdb_mb),

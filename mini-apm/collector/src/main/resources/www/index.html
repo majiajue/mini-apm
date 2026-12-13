@@ -2956,12 +2956,15 @@ function adCauses(data){
     return result;
   }
   result.append(el('p','muted',english?
-    'Compared with the preceding 10 minutes. Ranked by excess errors, then added time. These signals can overlap.':
-    '与前 10 分钟对比，按估算新增错误数、额外耗时排序。各项可能重叠，仅作排查线索。'));
+    'Compared with the preceding 10 minutes. Ranked by excess errors, then added time. Downstream times use linked entry spans. These signals can overlap.':
+    '与前 10 分钟对比，按估算新增错误数、额外耗时排序。下游耗时取关联入口，影响可能重叠，仅作排查线索。'));
   for(const [i,c] of data.causes.entries()){
     const row=el('div','ad-cause');
     const title=el('div','');
-    title.append(el('strong','',(i+1)+'. '+(c.kind==='sql'?'SQL':english?'Instance':'实例')+' · '+c.label),
+    const downstream=c.kind==='downstream';
+    const kind=downstream?(english?'Downstream':'下游服务'):c.kind==='sql'?'SQL':english?'Instance':'实例';
+    const target=downstream?data.service+' → '+c.label:c.label;
+    title.append(el('strong','',(i+1)+'. '+kind+' · '+target),
       el('small','muted',(english?'Samples ':'样本 ')+c.history+' → '+c.samples));
     row.append(title);
     const delta=(label,before,after,unit)=>{
@@ -2972,9 +2975,14 @@ function adCauses(data){
     delta(english?'Mean time':'平均耗时',c.previousMs,c.meanMs,' ms');
     delta(english?'Error rate':'错误率',c.previousRate,c.errorRate,'%');
     const actions=el('div','');
+    if(downstream){
+      const inspect=el('a','ad-downstream',english?'Inspect service':'查看下游');
+      inspect.href=hashFor('anomalies',{service:c.sample.service,endMs:data.toMs+1});
+      actions.append(inspect);
+    }
     actions.append(sqlSpanLink(c.sample,english?'Sample trace':'样本链路'));
     const logs=el('a','',english?'Logs':'日志');
-    logs.href=hashFor('logs',{service:data.service,traceId:c.sample.traceId,fromMs:data.fromMs,toMs:data.toMs});
+    logs.href=hashFor('logs',{service:c.sample.service,traceId:c.sample.traceId,fromMs:data.fromMs,toMs:data.toMs});
     actions.append(logs);row.append(actions);result.append(row);
   }
   return result;

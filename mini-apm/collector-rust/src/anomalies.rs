@@ -130,7 +130,14 @@ fn causes(db: Db<'_>, service: &str, from: i64, end: i64) -> Result<Vec<Value>> 
     let since = (from - 10 * MINUTE) * 1000;
     let until = end * 1000 - 1;
     let source = crate::slow_sql::source(" AND service=?");
-    db.json(&format!(r#"{source}, observations AS (
+    db.json(&format!(r#"{source}, callers AS (
+        -- Only a real EXIT -> ENTRY edge is evidence of a call. Keep one
+        -- identity per caller; a reused span ID across instances is ambiguous.
+        SELECT trace_id,span_id
+        FROM spans WHERE service=? AND kind='EXIT' AND component NOT IN ('jdbc','db')
+          AND start_micros BETWEEN ? AND ?
+        GROUP BY trace_id,span_id HAVING count(*)=1
+    ), observations AS (
         SELECT 'sql' AS dim, fingerprint AS id, shape AS label, service,instance,
                trace_id,span_id,start_micros,duration_micros,error
         FROM sql_spans
@@ -138,6 +145,11 @@ fn causes(db: Db<'_>, service: &str, from: i64, end: i64) -> Result<Vec<Value>> 
         SELECT 'instance',instance,instance,service,instance,trace_id,root_span_id,
                start_micros,duration_micros,error
         FROM traces WHERE start_micros BETWEEN ? AND ? AND service=? AND span_count>0
+        UNION ALL
+        SELECT 'downstream',c.service,c.service,c.service,c.instance,c.trace_id,c.span_id,
+               c.start_micros,c.duration_micros,c.error
+        FROM spans c SEMI JOIN callers p ON p.trace_id=c.trace_id AND p.span_id=c.parent_id
+        WHERE c.kind='ENTRY' AND c.service<>? AND c.start_micros BETWEEN ? AND ?
     ), measured AS (
         SELECT *, start_micros>=? AS current_minute FROM observations
     ), by_target AS (
@@ -161,7 +173,14 @@ fn causes(db: Db<'_>, service: &str, from: i64, end: i64) -> Result<Vec<Value>> 
     FROM changes
     WHERE (ms-previous_ms>=greatest(5,previous_ms*0.2) OR extra_errors>=2)
     ORDER BY extra_errors DESC,extra_ms DESC,dim,id LIMIT 5"#),
-    &[int(since),int(until),text(service),int(since),int(until),text(service),int(from*1000)])
+    &[
+        int(since),int(until),text(service),
+        // Include callers near the boundary without joining all historical spans.
+        text(service),int(since-MINUTE*1000),int(until+MINUTE*1000),
+        int(since),int(until),text(service),
+        text(service),int(since),int(until),
+        int(from*1000),
+    ])
 }
 
 // Evidence is a separate, user-selected minute. Reuse the masked SQL view.

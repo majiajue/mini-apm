@@ -33,6 +33,8 @@ struct MoveTiming {
     wal_after: u64,
     checkpoint_mib: u64,
     max_slice_us: u64,
+    max_sync_us: u64,
+    sync_us: u64,
 }
 
 #[derive(Default)]
@@ -55,6 +57,7 @@ struct Stats {
     delayed_ms: u64,
     last_slow_trace: Option<Instant>,
     trace_yields: u64,
+    audit_yields: u64,
     write_yields: u64,
 }
 
@@ -190,11 +193,11 @@ impl Tiering {
           "failures":s.failures,"refreshes":s.refreshed,"movedRows":s.moved,
           "expiredRows":s.expired,"lastHour":s.last_hour,"activeHour":s.active_hour,
           "completedSlices":s.done,"totalSlices":s.total,"paused":s.paused,
-          "traceYields":s.trace_yields,"writeYields":s.write_yields,"yieldMs":self.delay_ms,"yieldCount":s.yields,"delayedMs":s.delayed_ms})
+          "traceYields":s.trace_yields,"auditYields":s.audit_yields,"writeYields":s.write_yields,"yieldMs":self.delay_ms,"yieldCount":s.yields,"delayedMs":s.delayed_ms})
     }
     // Never sleep inside a DuckDB worker. At a slice boundary prefer a
     // quiet gap in trace traffic, but bound the wait to avoid starvation.
-    fn throttle(&self, app: &crate::Collector) {
+    fn throttle(&self, app: &crate::Collector, previous: Duration) {
         if self.delay_ms == 0 {
             return;
         }
@@ -212,14 +215,15 @@ impl Tiering {
         let busy = app.log_searches.waiting.available_permits() < app.log_searches.wait_capacity
             || app.reads.waiting.available_permits() < app.reads.wait_capacity;
         let quiet = Duration::from_millis(self.delay_ms * 2);
-        let recent_slow = || {
+        let audit_stalled = || app.writer.stats.timing.audit_write.recently_stalled();
+        let recent_slow_trace = || {
             self.stats
                 .lock()
                 .unwrap()
                 .last_slow_trace
                 .is_some_and(|at| at.elapsed() < quiet)
         };
-        if !busy && !priority() && !recent_slow() && !writing() {
+        if !busy && !priority() && !audit_stalled() && !recent_slow_trace() && !writing() {
             return;
         }
         {
@@ -229,25 +233,32 @@ impl Tiering {
         }
         let start = Instant::now();
         if busy {
-            std::thread::sleep(Duration::from_millis(self.delay_ms));
+            // Share storage bandwidth under continuous pressure. A slow
+            // previous COPY earns the foreground up to three yield periods.
+            let budget = Duration::from_millis(self.delay_ms);
+            std::thread::sleep(previous.clamp(budget, budget * 3));
         }
         // An expensive read can finish between two pressure samples.
         // Give it a short recovery window but never starve maintenance.
         let mut delayed_for_trace = false;
+        let mut delayed_for_audit = false;
         let mut delayed_for_write = false;
         while start.elapsed() < Duration::from_millis(self.delay_ms * 4) {
-            let slow = recent_slow();
+            let audit = audit_stalled();
+            let slow = recent_slow_trace();
             let write = writing();
-            if !slow && !priority() && !write {
+            if !audit && !slow && !priority() && !write {
                 break;
             }
             delayed_for_trace |= slow;
+            delayed_for_audit |= audit;
             delayed_for_write |= write;
             std::thread::sleep(Duration::from_millis(5));
         }
         let mut s = self.stats.lock().unwrap();
         s.paused = false;
         s.write_yields += u64::from(delayed_for_write);
+        s.audit_yields += u64::from(delayed_for_audit);
         s.trace_yields += u64::from(delayed_for_trace);
         s.delayed_ms += start.elapsed().as_millis() as u64;
     }
@@ -411,7 +422,7 @@ impl Tiering {
                     parts.push(part);
                     moved = rows as u64;
                 }
-                self.throttle(app);
+                self.throttle(app, Duration::from_micros(timing.max_slice_us));
                 timing.wal_before = app.backend.wal_bytes().unwrap_or(0);
                 let deleting = Instant::now();
                 let deleted = db.update(
@@ -501,7 +512,7 @@ fn save_hour(
     let count = if tier.delay_ms == 0 {
         1
     } else {
-        ((rows + previous.map_or(0, |p| p.rows) - 1) / 100_000 + 1).clamp(1, 12) as usize
+        ((rows + previous.map_or(0, |p| p.rows) - 1) / 85_000 + 1).clamp(1, 12) as usize
     };
     let mut part = Part {
         hour,
@@ -516,9 +527,10 @@ fn save_hour(
         stats.total = count;
     }
     let previous = previous.map(|p| p.source(folder)).transpose()?;
+    let mut previous_cost = Duration::ZERO;
     for (i, path) in part.paths(folder)?.into_iter().enumerate() {
         ensure!(!path.try_exists()?, "duplicate generation");
-        tier.throttle(app);
+        tier.throttle(app, previous_cost);
         let copying = Instant::now();
         let edge = |k: usize| hour * HOUR + HOUR * k as i64 / count as i64;
         let condition = format!(
@@ -544,7 +556,12 @@ fn save_hour(
             sql_path(&path)?
         ))?;
         let file = File::open(&path)?;
+        let syncing = Instant::now();
         file.sync_all()?;
+        let sync_us = syncing.elapsed().as_micros() as u64;
+        timing.max_sync_us = timing.max_sync_us.max(sync_us);
+        timing.sync_us += sync_us;
+        previous_cost = copying.elapsed();
         let bytes = file.metadata()?.len();
         if count > 1 {
             part.slices[i] = bytes;

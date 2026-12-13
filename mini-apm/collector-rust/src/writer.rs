@@ -105,7 +105,14 @@ impl Writer {
                          SET max_vacuum_tasks=1",
                 )?;
             }
-            ingest::init_writer(db, managed)
+            let layout = ingest::init_writer(db, managed)?;
+            // Schema upgrades and log table conversion can leave a large
+            // first checkpoint. Finish it before accepting telemetry, while
+            // this tenant still has only one open connection.
+            if small_managed {
+                db.exec("CHECKPOINT")?;
+            }
+            Ok(layout)
         })?;
         let reader = session.reader()?;
         let capacity = crate::setting("MINI_ALERT_QUEUE_CAPACITY", 8, 0, 256)?;
@@ -141,6 +148,7 @@ impl Writer {
                     batch,
                     direct,
                     Duration::from_millis(flush as u64),
+                    small_managed,
                 )
             })?;
         Ok((
@@ -254,6 +262,7 @@ fn run(
     max: usize,
     mut direct: ingest::Layout,
     flush: Duration,
+    small_managed: bool,
 ) {
     let mut pending = None;
     while let Some(work) = pending.take().or_else(|| recv.recv().ok()) {
@@ -273,7 +282,9 @@ fn run(
                         node.get("entries").and_then(Value::as_array).is_some_and(|v| v.len() >= 16)));
                 let deadline = queued
                     + if bulk && !session.backend.remote() {
-                        flush.min(Duration::from_millis(2))
+                        // Let neighboring streams share a commit. Never add a
+                        // second delay if this batch already waited in the queue.
+                        flush.min(Duration::from_millis(if small_managed { 5 } else { 2 }))
                     } else {
                         flush
                     };
@@ -432,7 +443,15 @@ mod tests {
         }
         drop(send);
         stats.depth.store(2, Ordering::Relaxed);
-        run(session, recv, &stats, 2, direct, Duration::from_millis(1));
+        run(
+            session,
+            recv,
+            &stats,
+            2,
+            direct,
+            Duration::from_millis(1),
+            false,
+        );
         result.try_recv()??;
         assert_eq!(budget.available_permits(), 2);
         assert_eq!(stats.writes.load(Ordering::Relaxed), 2);

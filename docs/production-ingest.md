@@ -41,7 +41,7 @@ java -Xms512m -Xmx2g -cp 'collector/target/collector.jar:collector/target/lib/*'
 | `MINI_INGEST_MAX_MIB` | 8 | 每个遥测请求解压后的大小上限，超过返回 413。Quack 试点固定为 1 MiB。代理仍需设置请求体上限和读取超时 |
 | `MINI_WRITE_QUEUE_CAPACITY` | 10000 | 待写任务数，满时返回 503 和 `Retry-After`。任务数与字节内存占用需要分别预算 |
 | `MINI_WRITE_BATCH_SIZE` | 500 | 每事务最多处理的任务数，每个任务可包含多个 span 或指标点 |
-| `MINI_WRITE_FLUSH_MS` | 10 | 从首任务入队开始计算的合批等待上限。内嵌模式首项已含多个遥测项或至少 16 条日志时最多等 2 ms |
+| `MINI_WRITE_FLUSH_MS` | 10 | 从首任务入队开始计算的合批等待上限。内嵌模式首项已含多个遥测项或至少 16 条日志时，小预算自动分层最多等 5 ms，其他配置最多等 2 ms |
 | `MINI_WRITE_TIMEOUT_MS` | 10000 | HTTP 写任务提交的等待上限。现有 Java exporter 默认单次读取超时 5000 ms，客户端更早超时的场景应依靠重试和幂等 |
 | `MINI_DUCKDB_THREADS` | 0 | 引擎内部线程数，0 使用 DuckDB 默认值 |
 | `MINI_DUCKDB_MEMORY_MB`、`MINI_DUCKDB_TEMP_LIMIT_MB` | 0 | 引擎缓冲管理器和临时文件空间上限。0 使用 DuckDB 默认值 |
@@ -127,9 +127,11 @@ Rust 内嵌模式每租户默认增加一个连接，供自动和人工评估、
 | `queryWait` | 进入查询准入到阻塞任务开始，包含等待读连接和线程。未开始的查询不计入 |
 | `queryRun` | 从读会话执行到生成响应，包含结果转换，不含 HTTP 传输 |
 | `auditWait` | 审计记录入队到专用线程开始处理 |
-| `auditWrite` | 追加一行及按需同步文件的耗时。仅有确定租户的记录参与两个审计阶段的统计 |
+| `auditWrite` | 每条记录所在批次的执行耗时，含按需同步。仅确定租户的请求计入租户审计耗时 |
+| `auditAppend` | 实际的文件追加操作，每次最多合并 32 条同租户已就绪查询。合并后计数可低于 `auditWrite` |
+| `auditSync` | 登录和管理等需同步的记录调用 `sync_data` 的耗时，管理意图同步成功后才执行操作 |
 
-各阶段从进程启动起独立累计。用 `count` 看完成次数，`lastUs`、`maxUs` 看最近耗时和峰值（微秒），`maxAtMs` 看峰值结束时间。耗时达到 `slowThresholdUs`（1 秒）就累计到 `slowCount`。`lastSlowAtMs` 为最近一次慢操作结束时间。时间戳为 Unix 毫秒，0 表示暂无记录。阶段峰值可能来自不同请求，不能相加。轻量查询跳过数据库，仍等待自身审计确认，当前请求的审计耗时要到后续采样才能看到。
+各阶段从进程启动起独立累计。`over20ms` 记录耗时达到 20 ms 的次数，`lastStallMs` 记录最近一次发生时间。用 `count` 看完成次数，`lastUs`、`maxUs` 看最近耗时和峰值（微秒），`maxAtMs` 看峰值结束时间。耗时达到 `slowThresholdUs`（1 秒）就累计到 `slowCount`。`lastSlowAtMs` 为最近一次慢操作结束时间。时间戳为 Unix 毫秒，0 表示暂无记录。阶段峰值可能来自不同请求，不能相加。轻量查询跳过数据库，仍等待自身审计确认，当前请求的审计耗时要到后续采样才能看到。
 
 对照 `request-errors.jsonl` 的出错时间和前后采样的慢操作计数，先判断是等待还是执行。顶层 `committedWithoutReceiver` 按遥测请求计数，表示事务成功后收集端内部已无人接收写入结果。HTTP 发送途中也可能丢失响应，此时计数可为零。仍需按租户核对最终入库条数和客户端回执。
 
@@ -825,9 +827,9 @@ export MINI_LOG_HINT_HOURS=12
 
 #### 归档限速和存储视图
 
-- `MINI_LOG_YIELD_MS` 默认 60，允许 0–500。正值时每小时按待合并行数每 10 万条规划一个等时长分片，最多 12 片。数据倾斜时单片可能超过 10 万行。片间及删除前检查当前租户压力。日志或普通读准入出现排队时休眠一个配置周期，链路活跃或写队列超过一项时以 5 ms 间隔复查，链路查询耗时达到半个周期（最低 1 ms）时，还会等到最近一次慢查询结束后两个周期再继续，合计单次等待约以四个周期为限。可在 `logTiering.traceYields` 查看因慢查询延长让行的次数。设为 0 时后续写回单文件且不主动等待。该设置不限制每秒字节数。旧版收集端不能识别多文件小时，回退前须恢复兼容的热库及归档快照。
-- 低内存内嵌自动分层对大批热表删除临时调整 WAL 检查点阈值。持续上报时，归档发布后在提交前额外让行，等待预算为两倍 `MINI_LOG_YIELD_MS`，上限 120 ms。设为 0 可关闭让行，WAL 调整仍然生效。这段让行单独计入 `logTiering.lastMove.commitYieldUs`，不计入分片让行的 `delayedMs`。详见[批量写入与滚动时间窗口](design.md#11717-批量写入与滚动时间窗口)。
-- `GET /api/system/status?light=true` 的 `logTiering` 增加 `paused`、`yieldMs`、`yieldCount`、`delayedMs`、`activeHour`、`completedSlices` 和 `totalSlices`。进度表示当前 UTC 小时写完的分片数，核对、发布和热库提交成功后才累计 `movedRows`。让行次数和时间从进程启动开始累加。归档与上报共用数据库资源，遇到压力时积压可能增加。
+- `MINI_LOG_YIELD_MS` 默认 60，允许 0–500。正值时每小时按待合并行数每 8.5 万条规划一个等时长分片，最多 12 片。遇到数据倾斜或分片数上限时，单片可能超过 8.5 万行。片间及删除前检查当前租户压力。日志或普通读准入出现排队时，按上个分片耗时休眠一至三个配置周期，首片按一个周期，删除前参考最慢片。近期审计执行停顿、链路活跃或写队列非空时以 5 ms 间隔复查，链路查询耗时达到半个周期（最低 1 ms）时，还会等到最近一次慢查询结束后两个周期再继续，合计单次等待约以四个周期为限。可在 `logTiering.traceYields` 查看因慢查询或审计停顿延长让行的次数。`lastMove.syncUs` 与 `lastMove.maxSyncUs` 分别是本次归档各 Parquet 文件同步的累计值和最大值，单位为微秒，已计入导出耗时。设为 0 时后续写回单文件且不主动等待。该设置不限制每秒字节数。旧版收集端不能识别多文件小时，回退前须恢复兼容的热库及归档快照。
+- 单租户内嵌预算在 1 至 384 MB 且开启自动分层时，写入布局初始化后先完成一次检查点再提供服务，启动耗时可能增加。正常 WAL 阈值为 4 MiB，对大批热表删除临时调整检查点阈值。持续上报时，归档发布后在提交前额外让行，等待预算为两倍 `MINI_LOG_YIELD_MS`，上限 120 ms。设为 0 可关闭让行，WAL 调整仍然生效。这段让行单独计入 `logTiering.lastMove.commitYieldUs`，不计入分片让行的 `delayedMs`。详见[批量写入与滚动时间窗口](design.md#11717-批量写入与滚动时间窗口)。
+- `GET /api/system/status?light=true` 的 `logTiering` 增加 `paused`、`yieldMs`、`yieldCount`、`delayedMs`、`activeHour`、`completedSlices` 和 `totalSlices`。进度表示当前 UTC 小时写完的分片数，核对、发布和热库提交成功后才累计 `movedRows`。让行次数和时间从进程启动开始累加。额外等待时如观察到慢链路、审计停顿或写入压力，分别累计到 `traceYields`、`auditYields` 和 `writeYields`，同一次等待可命中多项。归档与上报共用数据库资源，遇到压力时积压可能增加。
 - 在 [7072 系统与存储](https://127.0.0.1:7072/?lang=zh-CN#system) 查看。完整接口 `GET /api/system/status?storage=true` 返回 `logStorage`。热库为应用日志表已落盘块的去重估算，未计内存增量、索引和溢出块，顶部数据库大小包含其他表。冷库使用清单文件实际大小，不含未发布文件。横条按行数显示，重叠时不能视为唯一行数。压缩节省比例按最新分区中最多 12 个文件的列块计算，等于 1 减压缩后字节与未压缩字节之比。该数值不代表整库节省率。自动模式每秒检查进度，只读模式每 10 秒刷新状态。配置在启动时生效，页面仅展示策略。
 - `MINI_LOG_HINT_HOURS` 启用时增加相邻汉字倒排。精确表最多 8192 个汉字对，超出时按需分配两组固定槽位。12 和 24 小时覆盖的倒排位图上限分别为 1.5 MiB 和 3 MiB，另有词项表及原小时摘要开销。查看 `emptyLogRanges.summary.hanTerms`（精确词项数）、`postingBytes`（全部倒排位图）、`overflowBytes`（其中的散列位图）和 `prunedMinutes`。候选必须通过原文检查。外部清单切换后旧摘要停止生效，需重启预热。
 - 每个租户的 `traceReservedReaders` 显示预留数。内嵌模式至少两条读连接时预留一条，链路列表、详情和相关节点查询使用 `traceAdmission`。单连接场景和 Quack 共用普通队列。执行线程、磁盘和引擎内存仍然共享。
@@ -907,7 +909,9 @@ java -Xmx128m --class-path 'collector/target/lib/*' scripts/fixtures/VerifyLogMi
 - 前两个完整分钟里出现过延迟弱信号，当前延迟采用弱上限。错误率需要前两分钟中至少一次超过常规上限，或两次均出现弱信号，当前才采用弱上限。错误率上限不超过 100%。`latencyWeak` 和 `errorsWeak` 标出靠弱上限检出的分钟。
 - 超过当前上限后，若延迟比基线高至少 `max(50 ms, 基线 × 0.5)` 或错误率高至少 `max(12, 600/n)` 个百分点，对应指标直接满足告警条件。否则该指标还需要前两分钟内至少一次弱信号。重查同一分钟不会累积次数。`latencyAction` 和 `errorAction` 分别给出 `fire`、`hold` 或 `clear`，实际事件仍取决于已启用的规则和当前状态。
 
-**根因候选**　选中分钟后对比之前 10 分钟，按实例和脱敏 SQL 指纹各自聚合。入选条件为该分钟至少 3 个样本，历史至少 10 个，平均耗时增加至少 `max(5 ms, 历史均值 × 0.2)` 或估算新增错误至少 2 次。使用当前调用量乘以正向错误率差或平均耗时差估算影响，按新增错误、额外耗时降序取前五。样本优先选错误调用，再按耗时取最慢。一个慢 SQL 也可能计入所在实例的耗时，两项不能相加。
+**根因候选**　选中分钟后对比之前 10 分钟，按实例、脱敏 SQL 指纹和直接下游服务各自聚合。入选条件为该分钟至少 3 个样本，历史至少 10 个，平均耗时增加至少 `max(5 ms, 历史均值 × 0.2)` 或估算新增错误至少 2 次。使用当前调用量乘以正向错误率差或平均耗时差估算影响，按新增错误、额外耗时降序取前五。样本优先选错误调用，再按耗时取最慢。一个慢 SQL 也可能计入所在实例的耗时，两项不能相加。
+
+**跨服务排查**　从“下游服务”行可查看样本入口节点、同一个 Trace ID 的下游日志，或在原时间窗打开下游服务。只关联同链路并带有明确出口父节点的跨服务入口。时间归属、耗时和错误取下游入口，允许调用方出口时间领先或落后检索窗口至多一分钟。未采集到下游入口、时钟差过大、仅客户端超时等问题可能不出现在排名中。一个服务同时是多条调用链的下游时，只比较从所选调用方进入的样本。打开下游服务后改为该服务的全部入口。
 
 **接口和告警**　查询凭据可访问 `GET /api/anomalies?service=demo-order`。可选 `endMs` 为不晚于当前时间的 epoch 毫秒，向下取整到分钟，右端不包含。返回 30 个点及样本数、可比分钟数、基线、上限和异常标记。增加 `view=evidence` 获取结束时间前一分钟的样本、慢 SQL 和 `causes` 根因候选。历史窗口按现存数据重算。
 
@@ -930,6 +934,7 @@ python3 scripts/check-anomalies.py --binary "$bin" --seed 8931 --output "$out/ho
 python3 scripts/check-anomalies.py --binary "$bin" --seed 2718 --mild --output "$out/mild"
 python3 scripts/check-anomalies.py --binary "$bin" --seed 98747 --mild --output "$out/unseen"
 python3 scripts/check-anomalies.py --binary "$bin" --periodic --output "$out/periodic"
+python3 scripts/check-anomalies.py --binary "$bin" --cross-service --output "$out/cross"
 ```
 
 常规和弱异常回放各有 4 个服务，每项指标含 684 个正常分钟和 36 个异常分钟。`falseFireMinutes` 是正常分钟里满足触发条件的个数，`detectedIncidents` 按每段连续 3 分钟的注入故障计数，每段至少一个触发点就计入。两者都在事件去重和通知静默之前统计。周期场景另测 10 分钟的固定业务峰值，在第四天的峰值中间加入 3 分钟故障。
@@ -942,6 +947,10 @@ python3 scripts/benchmark-log-search.py --binary "$bin" --fixture "$work/rich.du
   --hint-hours 12 --unique-misses --segmented --span-writes --large-vocabulary \
   --fixed-seconds 150 --batch-hz 10 --tier-interval 32 --duckdb-mb 512 --aiops --output "$out/mixed"
 ```
+
+长测可改用 `--fixed-seconds 600 --tier-interval 145 --max-archive-write-p95-ms 100 --max-rss-mib 500`。默认将审计记录保存在新输出目录。可加 `--audit-dir /mnt/audit/new-test-dir`，让脚本在另一块盘上新建仅当前用户可读写的目录，仍校验审计内容。查看 `fixed.phaseTiming` 获取负载阶段耗时与停顿计数增量，`fixed.storageTiming` 包含预热。`fixed.auditSeparateDevice` 仅比较文件系统设备号，实际物理隔离需核对挂载关系。
+
+生产部署希望隔离审计时，使用 `MINI_AUDIT_LOG` 指向独立持久卷的 JSONL 文件。改路径前须核对归档器源路径与已有断点，保留旧审计文件，完成旧文件的归档校验。压测使用的临时目录仅供隔离测试。
 
 ### 告警与写入并发压测
 
