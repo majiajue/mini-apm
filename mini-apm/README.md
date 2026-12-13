@@ -4,7 +4,7 @@
 
 控制台与 Rust 登录页可切换简体中文和 English。选择会保存在当前浏览器；分享 `/?lang=en#traces` 可直接打开英文链路列表。
 
-Rust 7072 使用内嵌 DuckDB 时，可在「智能异常」按服务查看周期基线和弱异常，点击异常分钟查看根因候选，沿服务调用关系逐层反查链路、慢 SQL 和应用日志。[触发条件和复测命令](../docs/production-ingest.md#adaptive-alerts)
+Rust 7072 使用内嵌 DuckDB 时，可在「智能异常」按服务查看周期基线和弱异常，点击异常分钟查看根因候选、故障传播和采样影响范围，沿调用关系反查链路、慢 SQL 和应用日志。[触发条件和复测命令](../docs/production-ingest.md#adaptive-alerts)
 
 ## 快速开始
 

@@ -456,6 +456,13 @@ async fn main() -> Result<()> {
             Duration::from_secs(30),
             |app| async move { app.writer.alert(alerts::evaluate).await },
         ));
+        if log_tiering::background_enabled(&app) {
+            // Avoid phase-locking to common 100 ms flush and export clocks.
+            let interval = Duration::from_millis(997);
+            jobs.push(schedule(&app, interval, interval, |app| async move {
+                tokio::task::spawn_blocking(move || app.tiering.checkpoint(&app)).await?
+            }));
+        }
         if let Some(period) = app.tiering.period() {
             jobs.push(schedule(&app, period, period, |app| async move {
                 tokio::task::spawn_blocking(move || app.tiering.tick(&app)).await?

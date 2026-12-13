@@ -67,6 +67,7 @@ impl Timing {
 pub struct Timings {
     pub write_rows: Timing,
     pub commit: Timing,
+    pub checkpoint: Timing,
     pub query_wait: Timing,
     pub query_run: Timing,
     pub audit_wait: Timing,
@@ -78,7 +79,7 @@ pub struct Timings {
 impl Timings {
     pub fn status(&self) -> Value {
         json!({"slowThresholdUs":SLOW_US,
-            "writeRows":self.write_rows.status(), "commit":self.commit.status(),
+            "writeRows":self.write_rows.status(), "commit":self.commit.status(),"checkpoint":self.checkpoint.status(),
             "queryWait":self.query_wait.status(), "queryRun":self.query_run.status(),
             "auditWait":self.audit_wait.status(), "auditWrite":self.audit_write.status(),
             "auditAppend":self.audit_append.status(), "auditSync":self.audit_sync.status()})

@@ -828,7 +828,7 @@ export MINI_LOG_HINT_HOURS=12
 #### 归档限速和存储视图
 
 - `MINI_LOG_YIELD_MS` 默认 60，允许 0–500。正值时每小时按待合并行数每 8.5 万条规划一个等时长分片，最多 12 片。遇到数据倾斜或分片数上限时，单片可能超过 8.5 万行。片间及删除前检查当前租户压力。日志或普通读准入出现排队时，按上个分片耗时休眠一至三个配置周期，首片按一个周期，删除前参考最慢片。近期审计执行停顿、链路活跃或写队列非空时以 5 ms 间隔复查，链路查询耗时达到半个周期（最低 1 ms）时，还会等到最近一次慢查询结束后两个周期再继续，合计单次等待约以四个周期为限。可在 `logTiering.traceYields` 查看因慢查询或审计停顿延长让行的次数。`lastMove.syncUs` 与 `lastMove.maxSyncUs` 分别是本次归档各 Parquet 文件同步的累计值和最大值，单位为微秒，已计入导出耗时。设为 0 时后续写回单文件且不主动等待。该设置不限制每秒字节数。旧版收集端不能识别多文件小时，回退前须恢复兼容的热库及归档快照。
-- 单租户内嵌预算在 1 至 384 MB 且开启自动分层时，写入布局初始化后先完成一次检查点再提供服务，启动耗时可能增加。正常 WAL 阈值为 4 MiB，对大批热表删除临时调整检查点阈值。持续上报时，归档发布后在提交前额外让行，等待预算为两倍 `MINI_LOG_YIELD_MS`，上限 120 ms。设为 0 可关闭让行，WAL 调整仍然生效。这段让行单独计入 `logTiering.lastMove.commitYieldUs`，不计入分片让行的 `delayedMs`。详见[批量写入与滚动时间窗口](design.md#11717-批量写入与滚动时间窗口)。
+- 单租户内嵌预算在 1 至 384 MB 且开启自动分层时，写入布局初始化后先完成一次检查点再提供服务，启动耗时可能增加。初始自动检查点阈值为 4 MiB。单租户 192 至 384 MB 时，首次观察到 WAL 回落或大批删除前改为 32 MiB 兜底，后台在 WAL 达到 20 MiB 且写线程空闲时尝试检查点。更小预算仅在大批删除时临时提高阈值。持续上报时，归档发布后在提交前额外让行，等待预算为两倍 `MINI_LOG_YIELD_MS`，上限 120 ms。设为 0 可关闭让行，WAL 调整仍然生效。这段让行单独计入 `logTiering.lastMove.commitYieldUs`，不计入分片让行的 `delayedMs`。详见[批量写入与滚动时间窗口](design.md#11717-批量写入与滚动时间窗口)。
 - `GET /api/system/status?light=true` 的 `logTiering` 增加 `paused`、`yieldMs`、`yieldCount`、`delayedMs`、`activeHour`、`completedSlices` 和 `totalSlices`。进度表示当前 UTC 小时写完的分片数，核对、发布和热库提交成功后才累计 `movedRows`。让行次数和时间从进程启动开始累加。额外等待时如观察到慢链路、审计停顿或写入压力，分别累计到 `traceYields`、`auditYields` 和 `writeYields`，同一次等待可命中多项。归档与上报共用数据库资源，遇到压力时积压可能增加。
 - 在 [7072 系统与存储](https://127.0.0.1:7072/?lang=zh-CN#system) 查看。完整接口 `GET /api/system/status?storage=true` 返回 `logStorage`。热库为应用日志表已落盘块的去重估算，未计内存增量、索引和溢出块，顶部数据库大小包含其他表。冷库使用清单文件实际大小，不含未发布文件。横条按行数显示，重叠时不能视为唯一行数。压缩节省比例按最新分区中最多 12 个文件的列块计算，等于 1 减压缩后字节与未压缩字节之比。该数值不代表整库节省率。自动模式每秒检查进度，只读模式每 10 秒刷新状态。配置在启动时生效，页面仅展示策略。
 - `MINI_LOG_HINT_HOURS` 启用时增加相邻汉字倒排。精确表最多 8192 个汉字对，超出时按需分配两组固定槽位。12 和 24 小时覆盖的倒排位图上限分别为 1.5 MiB 和 3 MiB，另有词项表及原小时摘要开销。查看 `emptyLogRanges.summary.hanTerms`（精确词项数）、`postingBytes`（全部倒排位图）、`overflowBytes`（其中的散列位图）和 `prunedMinutes`。候选必须通过原文检查。外部清单切换后旧摘要停止生效，需重启预热。
@@ -882,7 +882,7 @@ python3 scripts/benchmark-log-search.py --binary "$BINARY" --fixture "$work/rich
 
 - `--fixed-seconds` 替代每客户端轮数。搜索并发 32，另有一路链路详情查询、两条独立的定时写入流。每流四条 HTTPS 连接轮流发包，每秒各计划发送 10 批。每批 32 条 INFO 或 4 条各 8 个 Span 的 gzip 链路。写入延迟从计划时间算到 HTTP 回执，包含调度、排队和追赶积压的耗时。查看 `fixed.startDelay` 识别发包落后。QPS 和实际写入率以包含尾部请求排空的总时长计算。
 - 日志时钟从合成库末尾开始，与单调时钟同步前移。除每 64 次一次的大词表核验外，搜索使用滚动的十小时窗口。最新页与 INFO 组合查询须能看到窗口内已确认的新批次。检查每个响应的时间范围和条件、最终行数、写入拒绝与失败、冷热覆盖和三次分层。默认租户承担负载，第二租户只测隔离。
-- `result.json` 的 `intervals` 逐分钟列出读写分位数和采样 RSS。`phases.during` 按写入计划时间或查询开始时间落入维护起止区间统计，包含归档让行。监控 `logTiering.writeYields`、`telemetryTiming`、`storageTiming.commit` 和 WAL 文件大小。小预算下的自动分层会更频繁地做检查点，详细范围见[批量写入与滚动时间窗口](design.md#11717-批量写入与滚动时间窗口)。本机合成负载用于回归，部署时需要按实际日志级别、字段分布和磁盘性能重新验证。
+- `result.json` 的 `intervals` 逐分钟列出读写分位数和采样 RSS。`phases.during` 按写入计划时间或查询开始时间落入维护起止区间统计，包含归档让行。监控 `logTiering.writeYields`、`telemetryTiming`、`storageTiming.commit` 和 WAL 文件大小。通过 `storageTiming.checkpoint` 查看后台检查点耗时和次数，`logTiering.checkpointFailures` 包含未完成的尝试，`lastWalBytes` 和 `checkpointWarmed` 显示最近采样及是否切换到稳态阈值。该计时不包含启动和引擎自动检查点，详细范围见[批量写入与滚动时间窗口](design.md#11717-批量写入与滚动时间窗口)。本机合成负载用于回归，部署时需要按实际日志级别、字段分布和磁盘性能重新验证。
 - 固定速率下，`moves[].during` 与 `moves[].after5s` 按每次维护分别统计期间和结束后 5 秒的两路批写与链路查询。`archiveAndRecovery` 汇总所有维护及其后 5 秒内的批写，每个计划时刻最多计一次。最后一次维护若靠近结束，恢复窗口可能不足 5 秒，需核对样本数。`worstScheduledMs` 记录每流全程最慢批次。结合 `moves[].lastMove` 区分文件导出、热表删除、清单发布及提交。
 - 可在命令中加 `--max-archive-write-p95-ms 100 --max-rss-mib 500`。脚本写出报告再校验。任一流的归档期间合并 P95 达到 100 ms、缺少样本，或收集端启动及混合负载两段中任一段的 RSS 采样峰值达到 500 MiB，均以非零退出。该检查不约束单次归档和全程 P99，需要单独审阅。RSS 间隔约 100 ms 加采样与状态请求耗时，可能漏掉短峰值，不含压测端。
 
@@ -913,6 +913,10 @@ java -Xmx128m --class-path 'collector/target/lib/*' scripts/fixtures/VerifyLogMi
 
 **跨服务排查**　从“下游服务”行可查看样本入口节点、同一个 Trace ID 的下游日志，或在原时间窗打开下游服务。只关联同链路并带有明确出口父节点的跨服务入口。时间归属、耗时和错误取下游入口，允许调用方出口时间领先或落后检索窗口至多一分钟。未采集到下游入口、时钟差过大、仅客户端超时等问题可能不出现在排名中。一个服务同时是多条调用链的下游时，只比较从所选调用方进入的样本。打开下游服务后改为该服务的全部入口。
 
+**故障传播与影响范围**　分钟详情中的 `impact` 展示入口和出口共同报错的调用边。箭头从调用方指向被调用方。点击服务名可在同一分钟继续排查，样本链路链接定位具体的 Span。只从所选入口分别向上、下游追踪，不扩展至同一上游的其他分支。服务和实例计数包含所选服务，同一链路可以经过多条边，不能把各边数字相加。成功降级、缺失节点、时钟偏差大或未采样的请求可能漏计。
+
+最多使用 128 条失败片段去重后的 Trace ID 和 4096 个入口、出口节点，节点范围向两侧各扩一分钟。`truncated` 表示输入超限，`edgeCount` 是分析样本内的服务对总数，`edges` 最多展示 12 条。`linkedTraces` 统计存在跨服务共同报错的样本链路数，`sampledTraces` 表示纳入分析的链路数。采样范围不能推算全部受影响用户，也不能证明调用方和被调用方的因果关系。
+
 **接口和告警**　查询凭据可访问 `GET /api/anomalies?service=demo-order`。可选 `endMs` 为不晚于当前时间的 epoch 毫秒，向下取整到分钟，右端不包含。返回 30 个点及样本数、可比分钟数、基线、上限和异常标记。增加 `view=evidence` 获取结束时间前一分钟的样本、慢 SQL 和 `causes` 根因候选。历史窗口按现存数据重算。
 
 从图表点「创建告警」，以管理凭据保存。API 沿用 `POST /api/alerts/rules`，示例如下。
@@ -935,6 +939,8 @@ python3 scripts/check-anomalies.py --binary "$bin" --seed 2718 --mild --output "
 python3 scripts/check-anomalies.py --binary "$bin" --seed 98747 --mild --output "$out/unseen"
 python3 scripts/check-anomalies.py --binary "$bin" --periodic --output "$out/periodic"
 python3 scripts/check-anomalies.py --binary "$bin" --cross-service --output "$out/cross"
+# 仅强制结束脚本自身启动的隔离测试收集端，使用全新输出目录。
+python3 scripts/check-checkpoint-recovery.py --binary "$bin" --output "$out/recovery"
 ```
 
 常规和弱异常回放各有 4 个服务，每项指标含 684 个正常分钟和 36 个异常分钟。`falseFireMinutes` 是正常分钟里满足触发条件的个数，`detectedIncidents` 按每段连续 3 分钟的注入故障计数，每段至少一个触发点就计入。两者都在事件去重和通知静默之前统计。周期场景另测 10 分钟的固定业务峰值，在第四天的峰值中间加入 3 分钟故障。
@@ -948,7 +954,7 @@ python3 scripts/benchmark-log-search.py --binary "$bin" --fixture "$work/rich.du
   --fixed-seconds 150 --batch-hz 10 --tier-interval 32 --duckdb-mb 512 --aiops --output "$out/mixed"
 ```
 
-长测可改用 `--fixed-seconds 600 --tier-interval 145 --max-archive-write-p95-ms 100 --max-rss-mib 500`。默认将审计记录保存在新输出目录。可加 `--audit-dir /mnt/audit/new-test-dir`，让脚本在另一块盘上新建仅当前用户可读写的目录，仍校验审计内容。查看 `fixed.phaseTiming` 获取负载阶段耗时与停顿计数增量，`fixed.storageTiming` 包含预热。`fixed.auditSeparateDevice` 仅比较文件系统设备号，实际物理隔离需核对挂载关系。
+长测可改用 `--fixed-seconds 600 --tier-interval 165 --max-archive-write-p95-ms 100 --max-write-p99-ms 100 --max-rss-mib 500`。两条写入流分别检查从计划发送到回执的全程 P99，达到限值就返回失败。默认将审计记录保存在新输出目录。可加 `--audit-dir /mnt/audit/new-test-dir`，让脚本在另一块盘上新建仅当前用户可读写的目录，仍校验审计内容。查看 `fixed.phaseTiming` 获取负载阶段耗时与停顿计数增量，`fixed.storageTiming` 包含预热。`fixed.checkpointSamples` 记录轮询首次观察到的后台检查点完成时间偏移和耗时，轮询间隔内可能漏掉中间事件。`fixed.auditSeparateDevice` 仅比较文件系统设备号，实际物理隔离需核对挂载关系。
 
 生产部署希望隔离审计时，使用 `MINI_AUDIT_LOG` 指向独立持久卷的 JSONL 文件。改路径前须核对归档器源路径与已有断点，保留旧审计文件，完成旧文件的归档校验。压测使用的临时目录仅供隔离测试。
 

@@ -191,7 +191,19 @@ def cross_service(client, tokens, end):
     for j, service in enumerate(services):
         path = f"/api/anomalies?service={service}&view=evidence&endMs={end}"
         evidence = call(client, read, path)
-        assert not call(client, tokens["tenant-b"]["query"], path)["causes"]
+        other = call(client, tokens["tenant-b"]["query"], path)
+        assert not other["causes"] and not other["impact"]["sampledTraces"]
+        impact = evidence["impact"]
+        assert impact["linkedTraces"] == impact["sampledTraces"] == 8
+        assert impact["services"] == impact["instances"] == 3
+        assert not impact["truncated"] and impact["edgeCount"] == 2
+        assert {(e["caller"], e["callee"]) for e in impact["edges"]} == set(zip(services, services[1:]))
+        for edge in impact["edges"]:
+            assert edge["traces"] == 8
+            sample = edge["sample"]
+            trace = call(client, read, "/api/traces/"+sample["traceId"])["spans"]
+            assert any(s["spanId"] == sample["spanId"] and s["service"] == sample["service"]
+                       and s["kind"] == "ENTRY" and s["error"] for s in trace)
         children = [c for c in evidence["causes"] if c["kind"] == "downstream"]
         assert [c["label"] for c in children] == list(services[j+1:j+2])
         if not children:

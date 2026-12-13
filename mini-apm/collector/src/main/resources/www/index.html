@@ -592,6 +592,20 @@ html:not([data-adaptive]) [data-nav="anomalies"] {display:none}
 .ad-row .badge {justify-self:start;white-space:normal}
 #ad-evidence {padding:18px;scroll-margin-top:76px;overflow-wrap:anywhere}
 #ad-evidence .ad-links {padding:10px 0;border-bottom:1px solid var(--border)}
+.ad-impact {margin-top:18px;font-size:13px;overflow-wrap:anywhere}
+.ad-impact .ad-summary {display:flex;gap:8px 22px;flex-wrap:wrap;margin:12px 0;padding:12px;background:var(--subtle);border-left:3px solid var(--primary)}
+.ad-impact .ad-summary strong {font-size:17px;margin-right:6px}
+.ad-impact .ad-edge {display:grid;align-items:center;grid-template-columns:minmax(0,1fr) minmax(110px,.35fr) auto;gap:8px 16px;padding:12px 0;border-bottom:1px solid var(--border)}
+.ad-impact .trace-id {font-family:inherit}
+.ad-impact .ad-path {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.ad-impact .ad-path a {font-weight:600}
+.ad-impact .ad-bar {height:4px;border-radius:2px;background:var(--border);margin-top:5px}
+.ad-impact .ad-bar div {height:100%;background:var(--error);border-radius:inherit}
+@media(max-width:767px){
+  .ad-impact .ad-edge {grid-template-columns:minmax(0,1fr) auto}
+  .ad-impact .ad-path {grid-column:1/-1}
+  .ad-impact a {padding:5px 0}
+}
 .ad-cause {display:grid;grid-template-columns:minmax(0,1.4fr) 1.2fr 1fr auto;align-items:center;gap:12px;padding:14px 0;border-bottom:1px solid var(--border);font-size:13px}
 .ad-cause small {display:block;margin:2px 0}
 .ad-cause div:last-child {display:flex;flex-wrap:wrap;gap:12px}
@@ -2948,6 +2962,44 @@ function adDecision(p){
   }
   return labels.join('  /  ');
 }
+function adImpact(data){
+  const info=data.impact,section=el('section','ad-impact');
+  if(!info||(!info.sampledTraces&&!info.truncated))return section;
+  section.append(el('h3','',english?'Error propagation and impact':'故障传播与影响范围'));
+  const summary=el('div','ad-summary');
+  for(const [n,label] of [[info.services,english?'Services':'涉及服务'],[info.instances,english?'Instances':'涉及实例'],
+      [info.linkedTraces+' / '+info.sampledTraces,english?'Linked / sampled failures':'跨服务 / 采样失败链路']]){
+    const stat=el('span','');stat.append(el('strong','num',String(n)),label);summary.append(stat);
+  }
+  section.append(summary);
+  if(info.truncated||info.edgeCount>info.edges.length){
+    section.append(el('p','muted',english?
+      `Partial results · up to 128 traces and 4,096 spans. Showing ${info.edges.length} of ${info.edgeCount} links.`:
+      `部分结果 · 最多采样 128 条链路和 4096 个节点，显示 ${info.edges.length} / ${info.edgeCount} 条调用关系。`));
+  }
+  if(!info.edges.length){
+    section.append(el('p','muted',english?'No linked failures in the sampled calls.':'样本中未找到上下游同时报错的调用。'));
+    return section;
+  }
+  section.append(el('p','muted',english?
+    'Caller → callee. Both services and the outbound call reported errors. Counts overlap and do not establish cause.':
+    '箭头表示调用方向。两端服务及出口均报错，链路数可能重叠，不能据此确定故障来源。'));
+  for(const edge of info.edges){
+    const row=el('div','ad-edge'),path=el('div','ad-path');
+    for(const name of [edge.caller,edge.callee]){
+      if(path.childElementCount)path.append(el('span','muted','→'));
+      const node=el(name===data.service?'strong':'a','',name);
+      if(name!==data.service)node.href=hashFor('anomalies',{service:name,endMs:data.toMs+1});
+      path.append(node);
+    }
+    const volume=el('div','',english?`${edge.traces} failed traces`:`${edge.traces} 条失败链路`);
+    const bar=el('div','ad-bar'),fill=el('div','');
+    fill.style.width=100*edge.traces/info.linkedTraces+'%';bar.append(fill);volume.append(bar);
+    row.append(path,volume,sqlSpanLink(edge.sample,english?'Sample trace':'样本链路'));
+    section.append(row);
+  }
+  return section;
+}
 function adCauses(data){
   const result=el('section','ad-causes');
   result.append(el('h3','',english?'Possible causes':'根因候选'));
@@ -3075,7 +3127,7 @@ async function adEvidence(p){
   try{
     const data=await api('/api/anomalies?'+new URLSearchParams({view:'evidence',service,endMs:toMs+1}));
     if(ticket!==ad.ticket)return;
-    detail.replaceChildren(adCauses(data),el('h3','',english?'Trace samples · up to three per outcome':'链路样本 · 成功与失败各取最慢三条'));
+    detail.replaceChildren(adCauses(data),adImpact(data),el('h3','',english?'Trace samples · up to three per outcome':'链路样本 · 成功与失败各取最慢三条'));
     for(const t of data.traces){
       const row=el('div','ad-links');
       row.append(el('span','badge '+(t.error?'error':'ok'),t.error?uiText('错误'):'OK'),el('strong','num',fmtMsVal(t.durationMs)),sqlSpanLink(t,t.traceId));

@@ -1,4 +1,5 @@
 //! Demand-driven detection on completed service minutes. No model state, writes or background job.
+mod impact;
 use crate::db::{Db, int, text};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -204,7 +205,7 @@ pub fn evidence(db: Db<'_>, service: &str, end: i64) -> Result<Value> {
     )?;
     let groups = crate::slow_sql::overview(db, " AND service=?", &params)?;
     Ok(
-        json!({"service":service,"fromMs":from,"toMs":end-1,"traces":traces,"slowSql":groups,"causes":causes(db,service,from,end)?}),
+        json!({"service":service,"fromMs":from,"toMs":end-1,"traces":traces,"slowSql":groups,"causes":causes(db,service,from,end)?,"impact":impact::read(db,service,from,end)?}),
     )
 }
 

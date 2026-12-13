@@ -70,7 +70,7 @@ def summary(values):
     )
 
 
-def check_limits(result, write_ms, rss_mib):
+def check_limits(result, write_ms, rss_mib, p99_ms=None):
     failures = []
     if write_ms is not None:
         during = result["phases"].get("during", {})
@@ -80,6 +80,13 @@ def check_limits(result, write_ms, rss_mib):
                 failures.append(f"{key}: no archive samples")
             elif timing["p95Ms"] >= write_ms:
                 failures.append(f"{key} archive P95 {timing['p95Ms']} ms >= {write_ms} ms")
+    if p99_ms is not None:
+        for key in ("concurrentWrites", "spanWrites"):
+            timing = result.get(key, {})
+            if not timing.get("n"):
+                failures.append(f"{key}: no fixed-rate samples")
+            elif timing["p99Ms"] >= p99_ms:
+                failures.append(f"{key} full P99 {timing['p99Ms']} ms >= {p99_ms} ms")
     if rss_mib is not None:
         peak = max(result["startupSampleRssMiB"], result["peakRssMiB"])
         if peak >= rss_mib:
@@ -92,6 +99,7 @@ def exercise(args, proc, connect, tokens, out):
     tier = args.tier_start_ms
     end = (tier or START) + args.hours * HOUR
     samples, trace_samples, write_samples, search_samples, moves = [], [], [], [], []
+    checkpoints = []
     cn = {
         "info": "订单处理步骤",
         "error": "订单处理失败",
@@ -133,6 +141,10 @@ def exercise(args, proc, connect, tokens, out):
                     samples.append((time.time_ns() // 1000000, rss / 1024))
                     health = json.loads(call(client, "/api/system/status?light=true")[1])
                     info = health["logTiering"]
+                    cp = health["storageTiming"].get("checkpoint", {})
+                    if cp.get("count") and (not checkpoints or checkpoints[-1]["count"] != cp["count"]):
+                        checkpoints.append(dict(count=cp["count"], lastUs=cp["lastUs"],
+                                                observedMs=samples[-1][0], failures=info["checkpointFailures"]))
                     if args.fixed_seconds and time.perf_counter() >= next_sample:
                         next_sample += 30
                         print("progress", json.dumps(dict(
@@ -725,6 +737,9 @@ def exercise(args, proc, connect, tokens, out):
                 # Process-lifetime maxima can come from initialization. Record
                 # counts separately for the concurrent read/write interval.
                 result["fixed"]["auditSeparateDevice"] = args.audit_file.stat().st_dev != out.stat().st_dev
+                result["fixed"]["checkpointSamples"] = [
+                    dict(item, observedMs=item["observedMs"]-wall[0]) for item in checkpoints
+                    if item["count"] > prior.get("checkpoint", {}).get("count", 0)]
                 result["fixed"]["phaseTiming"] = {
                     k: {field: sample[field]-prior[k][field] for field in ("count", "totalUs", "over20ms")
                         if field in sample}
@@ -827,7 +842,7 @@ def exercise(args, proc, connect, tokens, out):
     assert len(success) == len(rows) and not any(
         v for k, v in result["queue"].items() if k != "queueDepthPeak"
     )
-    check_limits(result, args.max_archive_write_p95_ms, args.max_rss_mib)
+    check_limits(result, args.max_archive_write_p95_ms, args.max_rss_mib, args.max_write_p99_ms)
 
 
 def main():
@@ -888,6 +903,8 @@ def main():
     parser.add_argument("--tier-interval", type=int, default=7, help="Seconds between tier checks")
     parser.add_argument("--max-archive-write-p95-ms", type=int,
                         help="Require both fixed-rate streams' aggregate archive P95 below this value")
+    parser.add_argument("--max-write-p99-ms", type=int,
+                        help="Require each full fixed-rate stream P99 below this value")
     parser.add_argument("--max-rss-mib", type=int,
                         help="Require sampled Collector RSS at startup and under load below this value")
     parser.add_argument("--aiops", action="store_true",
@@ -900,6 +917,10 @@ def main():
         not args.fixed_seconds or args.max_archive_write_p95_ms <= 0
     ):
         parser.error("--max-archive-write-p95-ms needs a positive limit and --fixed-seconds")
+    if args.max_write_p99_ms is not None and (
+        not args.fixed_seconds or args.max_write_p99_ms <= 0
+    ):
+        parser.error("--max-write-p99-ms needs a positive limit and --fixed-seconds")
     if args.max_rss_mib is not None and args.max_rss_mib <= 0:
         parser.error("--max-rss-mib must be positive")
     if args.fixed_seconds and (not args.span_writes or not 1 <= args.fixed_seconds <= 3600

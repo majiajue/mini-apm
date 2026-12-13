@@ -56,6 +56,9 @@ struct Stats {
     yields: u64,
     delayed_ms: u64,
     last_slow_trace: Option<Instant>,
+    checkpoint_failures: u64,
+    last_wal: u64,
+    warmed: bool,
     trace_yields: u64,
     audit_yields: u64,
     write_yields: u64,
@@ -72,6 +75,22 @@ pub struct Tiering {
 }
 
 const MIB: u64 = 1024 * 1024;
+// Leave room for a million-row delete plus telemetry during the export.
+// Smaller budgets retain the original 4 MiB automatic checkpoint cycle.
+const BACKGROUND_WAL: u64 = 20 * MIB;
+const FALLBACK_MIB: u64 = 32;
+
+pub fn background_enabled(app: &crate::Collector) -> bool {
+    app.writer.small_managed
+        && matches!(
+            app.backend,
+            crate::db::Backend::Embedded { memory: 192.., .. }
+        )
+}
+
+fn use_fallback(db: Db<'_>) -> Result<()> {
+    db.exec(&format!("SET checkpoint_threshold='{FALLBACK_MIB}MiB'"))
+}
 
 // A dense delete logs approximately one 64-bit row ID per record.
 // Reserve one normal WAL cycle beyond it. This is a trigger, not a file
@@ -193,7 +212,7 @@ impl Tiering {
           "failures":s.failures,"refreshes":s.refreshed,"movedRows":s.moved,
           "expiredRows":s.expired,"lastHour":s.last_hour,"activeHour":s.active_hour,
           "completedSlices":s.done,"totalSlices":s.total,"paused":s.paused,
-          "traceYields":s.trace_yields,"auditYields":s.audit_yields,"writeYields":s.write_yields,"yieldMs":self.delay_ms,"yieldCount":s.yields,"delayedMs":s.delayed_ms})
+          "checkpointFailures":s.checkpoint_failures,"lastWalBytes":s.last_wal,"checkpointWarmed":s.warmed,"traceYields":s.trace_yields,"auditYields":s.audit_yields,"writeYields":s.write_yields,"yieldMs":self.delay_ms,"yieldCount":s.yields,"delayedMs":s.delayed_ms})
     }
     // Never sleep inside a DuckDB worker. At a slice boundary prefer a
     // quiet gap in trace traffic, but bound the wait to avoid starvation.
@@ -284,6 +303,46 @@ impl Tiering {
             std::thread::sleep(Duration::from_millis(2));
         }
         start.elapsed().as_micros() as u64
+    }
+
+    // Use the existing archive connection. No extra writer, no FORCE, and no
+    // overlap with a move or its temporary change to the automatic threshold.
+    pub fn checkpoint(&self, app: &crate::Collector) -> Result<Value> {
+        let Ok(_slot) = MAINTENANCE.try_lock() else {
+            return Ok(Value::Null);
+        };
+        let Some(wal) = app.backend.wal_bytes() else {
+            return Ok(Value::Null);
+        };
+        // Keep the first automatic cycle short after schema changes. Only
+        // expand the budget once a WAL rollover has actually been observed.
+        let warmup = {
+            let mut stats = self.stats.lock().unwrap();
+            let previous = std::mem::replace(&mut stats.last_wal, wal);
+            !stats.warmed && wal < previous
+        };
+        if !warmup && wal < BACKGROUND_WAL {
+            return Ok(Value::Null);
+        }
+        let mut guard = self.session.lock().unwrap();
+        let session = guard.as_mut().context("archive session unavailable")?;
+        if warmup {
+            session.run(use_fallback)?;
+            self.stats.lock().unwrap().warmed = true;
+        }
+        if wal < BACKGROUND_WAL || app.writer.stats.executing.load(Ordering::Relaxed) {
+            return Ok(Value::Null);
+        }
+        let result = app
+            .writer
+            .stats
+            .timing
+            .checkpoint
+            .measure(|| session.run(|db| db.exec("CHECKPOINT")));
+        if result.is_err() {
+            self.stats.lock().unwrap().checkpoint_failures += 1;
+        }
+        result.map(|()| Value::Null)
     }
 
     pub fn tick(&self, app: &crate::Collector) -> Result<Value> {
@@ -395,16 +454,22 @@ impl Tiering {
                 )?;
                 // Give ongoing writes headroom for the COPY phase too.
                 if app.writer.small_managed && rows >= 131_072 {
-                    timing.checkpoint_mib =
-                        checkpoint_mib(app.backend.wal_bytes().unwrap_or(0), rows as u64);
-                    db.exec(&format!(
-                        "SET checkpoint_threshold='{}MiB'",
-                        timing.checkpoint_mib
-                    ))?;
-                    app.writer
-                        .stats
-                        .checkpoint_raised
-                        .store(true, Ordering::Relaxed);
+                    if background_enabled(app) {
+                        use_fallback(db)?;
+                        timing.checkpoint_mib = FALLBACK_MIB;
+                        self.stats.lock().unwrap().warmed = true;
+                    } else {
+                        timing.checkpoint_mib =
+                            checkpoint_mib(app.backend.wal_bytes().unwrap_or(0), rows as u64);
+                        db.exec(&format!(
+                            "SET checkpoint_threshold='{}MiB'",
+                            timing.checkpoint_mib
+                        ))?;
+                        app.writer
+                            .stats
+                            .checkpoint_raised
+                            .store(true, Ordering::Relaxed);
+                    }
                 }
                 if h < expire {
                     expired += rows as u64;
