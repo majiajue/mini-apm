@@ -7,9 +7,12 @@ import mini.apm.agent.util.Ids;
 import mini.apm.agent.util.Json;
 import mini.apm.agent.util.Reflect;
 
+import java.lang.ref.WeakReference;
+import java.net.HttpURLConnection;
 import java.time.Instant;
-import java.util.ArrayDeque;
-import java.util.Iterator;
+import java.util.ArrayList;
+import java.util.WeakHashMap;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -18,9 +21,52 @@ import java.util.concurrent.ThreadLocalRandom;
  */
 public final class Tracer {
 
-    private static final ThreadLocal<ArrayDeque<Span>> STACK = ThreadLocal.withInitial(ArrayDeque::new);
+    private static final ThreadLocal<Trace> ACTIVE = new ThreadLocal<>();
+    private static final LongAdder TRUNCATED = new LongAdder();
+    private static final LongAdder DROPPED = new LongAdder();
+
+    public static long truncatedTraces() { return TRUNCATED.sum(); }
+    public static long droppedSpans() { return DROPPED.sum(); }
+
+    // Parents precede children, so any prefix can be exported without orphaning a child.
+    private static final class Trace {
+        final int limit;
+        final ArrayList<Span> spans = new ArrayList<>(4);
+        Span current;
+        // Never keep the request body or socket alive until the root finishes.
+        WeakReference<HttpURLConnection> firstConnection;
+        Span firstExit;
+        WeakHashMap<HttpURLConnection, Span> otherExits;
+        WeakReference<HttpURLConnection> lastSkipped;
+        long dropped;
+
+        Trace(AgentConfig config) {
+            limit = config == null ? 256 : config.maxSpans();
+        }
+
+        Span lookup(HttpURLConnection http) {
+            if (firstConnection != null && firstConnection.refersTo(http)) return firstExit;
+            return otherExits == null ? null : otherExits.get(http);
+        }
+
+        void remember(HttpURLConnection http, Span exit) {
+            if (firstConnection == null) {
+                firstConnection = new WeakReference<>(http);
+                firstExit = exit;
+            } else {
+                if (otherExits == null) otherExits = new WeakHashMap<>();
+                otherExits.put(http, exit);
+            }
+        }
+
+        boolean admitChild() {
+            if (spans.size() < limit) return true;
+            dropped++;
+            return false;
+        }
+    }
+
     private static final ThreadLocal<Boolean> SUPPRESS = ThreadLocal.withInitial(() -> Boolean.FALSE);
-    private static final String SERVLET_ERROR = "jakarta.servlet.error.exception";
 
     /** Tomcat owns the root when its Valve surrounds this Servlet call. */
     private record ServletCall(Span root, boolean ownsRoot, MdcScope logScope) {}
@@ -68,9 +114,11 @@ public final class Tracer {
                     return servletCall(top, false, target);
                 }
             }
+            if (top != null && !ACTIVE.get().admitChild()) return null;
             String parent = null;
             String traceId = null;
-            Object header = Reflect.call(req, "getHeader", "traceparent");
+            ServletAccess access = ServletAccess.of(req);
+            Object header = access.traceparent(req);
             String[] parsed = parseTraceparent(header == null ? null : header.toString());
             if (parsed != null) {
                 traceId = parsed[0];
@@ -79,8 +127,8 @@ public final class Tracer {
             if (traceId == null) {
                 traceId = top != null ? top.traceId : Ids.traceId();
             }
-            String method = str(Reflect.call(req, "getMethod"), "?");
-            String uri = str(Reflect.call(req, "getRequestURI"), "?");
+            String method = clip(str(access.method(req), "?"), 64);
+            String uri = clip(str(access.uri(req), "?"), 4096);
             Span s = new Span(traceId, Ids.spanId(), parent, Span.Kind.ENTRY,
                     "http-server", method + " " + uri, nowUs());
             s.target = resp;
@@ -89,8 +137,8 @@ public final class Tracer {
             }
             s.tag("http.method", method);
             s.tag("http.url", uri);
-            Reflect.call(req, "setAttribute", "mini.apm.trace_id", s.traceId);
-            Reflect.call(req, "setAttribute", "mini.apm.span_id", s.spanId);
+            access.bind(req, "mini.apm.trace_id", s.traceId);
+            access.bind(req, "mini.apm.span_id", s.spanId);
             Object handle = tomcat ? s : servletCall(s, true, target);
             push(s);
             return handle;
@@ -106,8 +154,18 @@ public final class Tracer {
                 config != null && config.logCorrelationEnabled() ? MdcScope.enter(servlet, span) : null);
     }
 
+    private record Writing(Span span) {}
+
+    public static Object httpWriteEnter(Object conn) {
+        return httpClientEnter(conn, true);
+    }
+
     public static Object httpClientEnter(Object conn) {
-        if (isSuppressed() || conn == null) {
+        return httpClientEnter(conn, false);
+    }
+
+    private static Object httpClientEnter(Object conn, boolean writing) {
+        if (isSuppressed() || !(conn instanceof HttpURLConnection http)) {
             return null;
         }
         try {
@@ -118,24 +176,70 @@ public final class Tracer {
             if ("http-client".equals(top.component) && top.target == conn) {
                 return null; // JDK 在同一连接内重入 getInputStream，不重复建 span
             }
-            Object urlObj = Reflect.call(conn, "getURL");
-            String url = urlObj == null ? "?" : urlObj.toString();
-            String method = str(Reflect.call(conn, "getRequestMethod"), "GET");
+            Trace trace = ACTIVE.get();
+            if (trace.lastSkipped != null && trace.lastSkipped.refersTo(http)) return null;
+            Span pending = trace.lookup(http);
+            if (pending != null) {
+                if (writing || pending.target != null || pending.durationMicros != 0) return null;
+                // Resume the original EXIT without appending a second node. The
+                // caller may have interleaved several writes and SQL calls.
+                pending.target = http;
+                pending.caller = top;
+                trace.current = pending;
+                return pending;
+            }
+            if (!trace.admitChild()) {
+                trace.lastSkipped = new WeakReference<>(http);
+                return null;
+            }
+            Object urlObj = http.getURL();
+            String url = urlObj == null ? "?" : clip(urlObj.toString(), 4096);
+            String method = clip(str(http.getRequestMethod(), "GET"), 64);
+            if (writing && http.getDoOutput() && "GET".equals(method)) method = "POST";
             Span s = new Span(top.traceId, Ids.spanId(), top.spanId, Span.Kind.EXIT,
                     "http-client", method + " " + url, nowUs());
-            s.target = conn;
             // 下游的直接父节点必须是本次 EXIT，而不是调用方的 ENTRY
-            Reflect.call(conn, "setRequestProperty", "traceparent",
-                    "00-" + s.traceId + "-" + s.spanId + "-01");
+            try {
+                http.setRequestProperty("traceparent", "00-" + s.traceId + "-" + s.spanId + "-01");
+            } catch (IllegalStateException | SecurityException ignored) {
+                // Already connected or restricted. Still time the call.
+            }
             s.tag("http.method", method);
             s.tag("http.url", url);
-            s.tag("http.status_code", 0);
+            trace.remember(http, s);
+            if (writing) {
+                trace.spans.add(s);
+                return new Writing(s);
+            }
+            s.target = http;
             push(s);
             return s;
         } catch (Throwable t) {
             SimpleLog.debug("httpClientEnter failed: " + t);
             return null;
         }
+    }
+
+    /** Completed acquisitions are siblings of SQL, never part of the SQL duration. */
+    public static void hikariBorrow(String pool, long micros, Throwable failure, boolean timeout) {
+        AgentConfig config = cfg;
+        if (config == null || (failure == null && micros < config.hikariSlowUs())) return;
+        Span parent = peek();
+        if (parent == null || parent.poolWaits >= 32 || !ACTIVE.get().admitChild()) return;
+        long end = nowUs();
+        Span wait = new Span(parent.traceId, Ids.spanId(), parent.spanId, Span.Kind.EXIT,
+                "hikari", "HikariCP.getConnection", Math.max(parent.startMicros, end - micros));
+        wait.durationMicros = micros;
+        wait.tag("pool.name", pool);
+        wait.tag("pool.timeout", timeout);
+        if (failure != null) {
+            wait.error = true;
+            wait.tag("error.type", failure.getClass().getName());
+            wait.tag("error", failure.getClass().getSimpleName());
+            wait.tag("error.stack", formatStackTrace(failure, 24, 4096, false));
+        }
+        parent.poolWaits++;
+        ACTIVE.get().spans.add(wait);
     }
 
     public static Object jdbcEnter(Object stmt) {
@@ -148,32 +252,46 @@ public final class Tracer {
         }
         try {
             Span top = peek();
-            if (top == null) {
-                return null;
-            }
+            if (top == null || !ACTIVE.get().admitChild()) return null;
+            // Do not stringify a driver statement: its debug form can include bound values.
+            String driver = stmt.getClass().getName();
+            String system = driver.startsWith("org.h2.") ? "h2"
+                    : driver.startsWith("com.mysql.") ? "mysql"
+                    : driver.startsWith("org.postgresql.") ? "postgresql" : "jdbc";
             String sql = argSql;
-            if (sql == null) {
-                sql = str(Reflect.field(stmt, "sqlData"));
+            if (sql == null && system.equals("h2")) {
+                Object template = Reflect.field(Reflect.field(stmt, "command"), "sql");
+                if (template instanceof String text) sql = text;
+            }
+            if (sql == null && system.equals("postgresql")) {
+                Object template = Reflect.field(Reflect.field(stmt, "preparedQuery"), "key");
+                if (template instanceof String text) sql = text;
+            }
+            if (sql == null && system.equals("mysql")) {
+                Object template = Reflect.field(Reflect.field(stmt, "query"), "originalSql");
+                if (template instanceof String text) sql = text;
             }
             if (sql == null) {
-                sql = str(Reflect.field(stmt, "sql"));
+                for (String field : new String[]{"originalSql", "sql", "sqlData"}) {
+                    if (Reflect.field(stmt, field) instanceof String text) {
+                        sql = text;
+                        break;
+                    }
+                }
             }
-            if (sql == null) {
-                sql = str(Reflect.field(stmt, "originalSql"));
-            }
-            if (sql == null) {
-                sql = str(Reflect.call(stmt, "toString"), "unknown");
-            }
-            if (sql.length() > 256) {
-                sql = sql.substring(0, 256) + "...";
-            }
-            Object connObj = Reflect.call(stmt, "getConnection");
-            String url = str(Reflect.call(connObj, "getURL"), "");
+            if (sql == null || sql.isBlank()) sql = "JDBC";
+            if (sql.length() > 256) sql = sql.substring(0, 256) + "...";
             Span s = new Span(top.traceId, Ids.spanId(), top.spanId, Span.Kind.EXIT,
-                    "jdbc", sql.replaceAll("\\s+", " "), nowUs());
+                    "jdbc", sql, nowUs());
             s.tag("db.type", "jdbc");
-            if (!url.isEmpty()) {
-                s.tag("db.url", url);
+            s.tag("db.system", system);
+            AgentConfig config = cfg;
+            if (config != null && config.hasJdbcTargets() && (system.equals("mysql") || system.equals("postgresql"))) {
+                // Driver accessors only. Never fetch metadata, cache connections or export the URL.
+                Object connection = Reflect.call(stmt, "getConnection");
+                if (Reflect.call(connection, "getURL") instanceof String url) {
+                    s.tag("mini_apm.db.instance", config.jdbcTarget(url));
+                }
             }
             push(s);
             return s;
@@ -194,6 +312,16 @@ public final class Tracer {
     }
 
     private static void complete(Object handle, Object result, Throwable error) {
+        if (handle instanceof Writing write) {
+            // getOutputStream returning does not mean the body is sent. In
+            // particular, getResponseCode here would send an empty request.
+            if (error != null) {
+                Span span = write.span();
+                span.durationMicros = Math.max(1, nowUs() - span.startMicros);
+                recordError(span, error);
+            }
+            return;
+        }
         if (handle instanceof ServletCall call) {
             try {
                 if (call.ownsRoot()) {
@@ -222,17 +350,19 @@ public final class Tracer {
 
     private static void finish(Span s, Object result, Throwable err) {
         s.durationMicros = Math.max(1, nowUs() - s.startMicros);
-        pop(s);
+        Trace finished = pop(s);
         recordError(s, err);
         switch (s.component) {
             case "http-server" -> finishHttpServer(s, err);
             case "http-client" -> {
-                Object code = Reflect.call(s.target, "getResponseCode");
-                if (code instanceof Number n) {
-                    s.tags.put("http.status_code", n.intValue());
-                    if (n.intValue() >= 500) {
-                        s.error = true;
-                    }
+                HttpURLConnection http = (HttpURLConnection) s.target;
+                s.target = null;
+                try {
+                    int code = http.getResponseCode();
+                    s.tag("http.status_code", code);
+                    s.error |= code >= 500;
+                } catch (Throwable ignored) {
+                    // No status available on transport failure.
                 }
             }
             case "jdbc" -> {
@@ -243,23 +373,17 @@ public final class Tracer {
             default -> {
             }
         }
-        Span parent = peek();
-        if (s.kind == Span.Kind.ENTRY && parent == null) {
-            finishTrace(s);
-        } else if (parent != null) {
-            parent.children.add(s);
-        } else {
-            finishTrace(s); // 兜底：无父的 EXIT 也独立成 trace
-        }
+        if (finished != null) finishTrace(finished);
     }
 
     private static void finishHttpServer(Span span, Throwable error) {
         Object request = span.tomcatRequest;
-        if (request != null && !span.error && Reflect.call(request, "getAttribute", SERVLET_ERROR) instanceof Throwable cause) {
+        ServletAccess access = request == null ? null : ServletAccess.of(request);
+        if (access != null && !span.error && access.error(request) instanceof Throwable cause) {
             recordError(span, cause); // 例如在 Servlet 之前抛出异常的 Filter。
         }
-        boolean statusReady = request != null
-                ? !Boolean.TRUE.equals(Reflect.call(request, "isAsync"))
+        boolean statusReady = access != null
+                ? !Boolean.TRUE.equals(access.async(request))
                 : error == null || Boolean.TRUE.equals(Reflect.call(span.target, "isCommitted"));
         // Servlet 回退路径在未提交的响应上看不到容器随后生成的状态，保留未知。
         if (statusReady && Reflect.call(span.target, "getStatus") instanceof Number code) {
@@ -324,7 +448,8 @@ public final class Tracer {
     }
 
     /** 入口 span 结束：采样决策 + 构建 trace JSON + 入上报队列。 */
-    private static void finishTrace(Span root) {
+    private static void finishTrace(Trace trace) {
+        Span root = trace.spans.get(0);
         try {
             AgentConfig c = cfg;
             Exporter e = exporter;
@@ -332,91 +457,111 @@ public final class Tracer {
                 return;
             }
             long durMs = root.durationMicros / 1000;
-            boolean keep = root.error
-                    || durMs >= c.slowThresholdMs()
-                    || ThreadLocalRandom.current().nextDouble() < c.samplingRate();
+            boolean important = root.error || durMs >= c.slowThresholdMs();
+            boolean keep = important || ThreadLocalRandom.current().nextDouble() < c.samplingRate();
             if (!keep) {
                 return;
             }
             StringBuilder b = new StringBuilder(1024);
-            b.append("{\"traceId\":").append(Json.str(root.traceId))
-                    .append(",\"service\":").append(Json.str(c.service()))
-                    .append(",\"instance\":").append(Json.str(Ids.INSTANCE))
-                    .append(",\"rootSpanId\":").append(Json.str(root.spanId))
-                    .append(",\"spans\":[");
-            appendSpan(b, root, true);
-            b.append("]}");
-            e.enqueueTrace(b.toString());
+            Json.append(b.append("{\"traceId\":"), root.traceId);
+            Json.append(b.append(",\"service\":"), c.service());
+            Json.append(b.append(",\"instance\":"), Ids.INSTANCE);
+            Json.append(b.append(",\"rootSpanId\":"), root.spanId);
+            appendSpan(b.append(",\"spans\":["), root);
+            int tagEnd = b.length() - 2;
+            // Reserve space for the closing brackets and truncation tags. Count UTF-8
+            // incrementally only when the worst case (3 bytes/code unit) could overflow.
+            int limit = e.traceByteLimit(important) - 128;
+            int measured = 0, bytes = 0;
+            for (int i = 1; i < trace.spans.size(); i++) {
+                int start = b.length();
+                Span child = trace.spans.get(i);
+                if (child.durationMicros == 0 && "http-client".equals(child.component)) {
+                    child.durationMicros = Math.max(1, root.startMicros + root.durationMicros - child.startMicros);
+                    child.tag("mini_apm.incomplete", true);
+                }
+                appendSpan(b.append(','), child);
+                if (b.length() <= limit / 3) continue;
+                bytes += Json.utf8Size(b, measured, limit - bytes);
+                if (bytes > limit) {
+                    b.setLength(start);
+                    trace.dropped += trace.spans.size() - i;
+                    break;
+                }
+                measured = b.length();
+            }
+            if (trace.dropped > 0) {
+                b.insert(tagEnd, ",\"mini_apm.spans.dropped\":" + trace.dropped
+                        + ",\"mini_apm.spans.limit\":" + trace.limit);
+                DROPPED.add(trace.dropped);
+                TRUNCATED.increment();
+            }
+            e.enqueueTrace(b.append("]}").toString(), important);
         } catch (Throwable t) {
             SimpleLog.debug("finishTrace failed: " + t);
         }
     }
 
-    private static void appendSpan(StringBuilder b, Span s, boolean first) {
-        if (!first) {
-            b.append(',');
-        }
-        b.append("{\"spanId\":").append(Json.str(s.spanId))
-                .append(",\"parentId\":").append(s.parentId == null ? "null" : Json.str(s.parentId))
-                .append(",\"kind\":\"").append(s.kind.name()).append("\",")
-                .append("\"component\":").append(Json.str(s.component))
-                .append(",\"name\":").append(Json.str(s.name))
-                .append(",\"startMicros\":").append(s.startMicros)
+    private static void appendSpan(StringBuilder b, Span s) {
+        Json.append(b.append("{\"spanId\":"), s.spanId);
+        b.append(",\"parentId\":");
+        if (s.parentId == null) b.append("null");
+        else Json.append(b, s.parentId);
+        b.append(",\"kind\":\"").append(s.kind.name()).append('"');
+        Json.append(b.append(",\"component\":"), s.component);
+        Json.append(b.append(",\"name\":"), s.name);
+        b.append(",\"startMicros\":").append(s.startMicros)
                 .append(",\"durationMicros\":").append(s.durationMicros)
                 .append(",\"error\":").append(s.error)
                 .append(",\"tags\":{");
-        boolean f2 = true;
-        for (java.util.Map.Entry<String, Object> en : s.tags.entrySet()) {
-            if (!f2) {
-                b.append(',');
-            }
-            b.append(Json.str(en.getKey())).append(':').append(tagValue(en.getValue()));
-            f2 = false;
+        for (int i = 0; i < s.tagSize; i += 2) {
+            if (i > 0) b.append(',');
+            Json.append(b, (String) s.tags[i]).append(':');
+            Object v = s.tags[i + 1];
+            if (v instanceof Number || v instanceof Boolean) b.append(v);
+            else Json.append(b, String.valueOf(v));
         }
         b.append("}}");
-        for (Span child : s.children) {
-            appendSpan(b, child, false);
-        }
     }
-
-    private static String tagValue(Object v) {
-        if (v instanceof Number || v instanceof Boolean) {
-            return String.valueOf(v);
-        }
-        return Json.str(String.valueOf(v));
-    }
-
-    // ---- 栈操作 ----
 
     private static void push(Span s) {
-        STACK.get().push(s);
+        Trace trace = ACTIVE.get();
+        if (trace == null) {
+            trace = new Trace(cfg);
+            ACTIVE.set(trace);
+        }
+        s.caller = trace.current;
+        trace.spans.add(s);
+        trace.current = s;
     }
 
     private static Span peek() {
-        ArrayDeque<Span> st = STACK.get();
-        return st.isEmpty() ? null : st.peek();
+        Trace trace = ACTIVE.get();
+        return trace == null ? null : trace.current;
     }
 
-    private static void pop(Span s) {
-        ArrayDeque<Span> st = STACK.get();
-        if (!st.isEmpty() && st.peek() == s) {
-            st.pop();
-            if (st.isEmpty()) {
-                STACK.remove(); // 避免线程复用后的泄漏
-            }
-            return;
-        }
-        // 顺序异常时容错移除
-        Iterator<Span> it = st.descendingIterator();
-        while (it.hasNext()) {
-            if (it.next() == s) {
-                it.remove();
-                break;
+    private static Trace pop(Span s) {
+        Trace trace = ACTIVE.get();
+        if (trace == null) return null;
+        if (trace.current == s) {
+            trace.current = s.caller;
+        } else {
+            for (Span child = trace.current; child != null; child = child.caller) {
+                if (child.caller == s) {
+                    child.caller = s.caller;
+                    break;
+                }
             }
         }
+        s.caller = null;
+        if (trace.current != null) return null;
+        ACTIVE.remove();
+        return trace;
     }
 
-    // ---- 工具 ----
+    private static String clip(String s, int max) {
+        return s.length() > max ? s.substring(0, max) : s;
+    }
 
     private static String[] parseTraceparent(String h) {
         if (h == null) {

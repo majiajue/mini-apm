@@ -1,0 +1,27 @@
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 160
+    spike_limit_mib: 32
+  resource/identity:
+    attributes:
+      - key: service.instance.id
+        value: ${env:MINI_INSTANCE}
+        action: upsert
+  batch:
+    timeout: 2s
+    send_batch_size: 256
+    send_batch_max_size: 512
+exporters:
+  otlphttp:
+    endpoint: ${env:MINI_OTLP_ENDPOINT}
+    tls:
+      ca_file: ${env:MINI_CA_FILE}
+    headers:
+      Authorization: "Bearer ${env:MINI_INGEST_TOKEN}"
+    sending_queue:
+      queue_size: 16
+service:
+  telemetry:
+    metrics:
+      level: none

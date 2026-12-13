@@ -117,10 +117,14 @@ environment=local
 collector.url=http://127.0.0.1:7070
 sampling.rate=1.0
 slow.threshold.ms=800
+trace.max.spans=256
 metric.interval.ms=5000
 flush.interval.ms=5000
 batch.size=200
+trace.batch.wait.ms=0
 queue.capacity=8192
+# 0 = automatic heap-based ceiling; positive values can lower the budget
+queue.bytes=0
 log.level=info
 EOF
 fi

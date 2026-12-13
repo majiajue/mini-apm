@@ -155,58 +155,81 @@ pub fn trace_filter(query: &Query) -> Result<TraceQuery> {
 }
 
 impl TraceQuery {
-    fn fetch(&self, db: Db<'_>, bounded: bool) -> Result<Vec<Value>> {
+    fn fetch(&self, db: Db<'_>, bounded: bool) -> Result<(Vec<Value>, bool)> {
         // A root outside the ordered seed can never precede a root inside it. Rank
         // *all* fragments of candidate IDs before checking that the winner is in seed.
         let mut params = self.root_params.clone();
         params.extend(self.trace_params.iter().cloned());
+        let capacity = (4 * (self.limit + 1)) as i64;
         let seed_limit = if bounded {
-            params.push(int((4 * (self.limit + 1)) as i64));
+            params.push(int(capacity));
             " ORDER BY start_micros DESC,trace_id DESC LIMIT ?"
         } else {
             ""
         };
         params.push(int(self.limit as i64 + 1));
+        // Read the candidate spans once for both root selection and page stats.
+        // On a full search, avoid materializing the entire spans table.
+        let (subset, span_source, marker) = if bounded {
+            params.push(int(capacity));
+            (
+                r#"candidate_spans AS MATERIALIZED (
+                SELECT trace_id,service,instance,span_id,parent_id,error
+                FROM spans SEMI JOIN seed USING(trace_id)
+              ),"#,
+                "candidate_spans",
+                "UNION ALL SELECT NULL, NULL, 'null' WHERE (SELECT count(*) FROM seed)=?",
+            )
+        } else {
+            ("", "spans", "")
+        };
         let sql = format!(
             r#"
           WITH seed AS MATERIALIZED (
             SELECT trace_id,service,instance,root_span_id FROM traces r
             WHERE {root_predicate} {trace_predicate}{seed_limit}
-          ), ranked AS (
-            SELECT t.*,row_number() OVER (PARTITION BY t.trace_id ORDER BY
+          ), {subset} ranked AS (
+            SELECT t.*,count(DISTINCT t.service) OVER (PARTITION BY t.trace_id) service_count,
+              row_number() OVER (PARTITION BY t.trace_id ORDER BY
                 CASE WHEN coalesce(s.parent_id,'')='' THEN 0 ELSE 1 END,
                 t.start_micros,t.service,t.instance,t.root_span_id) rn
             FROM (SELECT * FROM traces WHERE trace_id IN (SELECT trace_id FROM seed)) t
-            LEFT JOIN spans s ON s.trace_id=t.trace_id AND s.service=t.service
+            LEFT JOIN {span_source} s ON s.trace_id=t.trace_id AND s.service=t.service
               AND s.instance=t.instance AND s.span_id=t.root_span_id
           ), page AS MATERIALIZED (
             SELECT r.* FROM ranked r SEMI JOIN seed USING(trace_id,service,instance,root_span_id)
             WHERE r.rn=1
             ORDER BY r.start_micros DESC,r.trace_id DESC LIMIT ?
           ), stats AS (
-            SELECT trace_id,count(*) span_count,bool_or(error) has_error FROM spans
-            SEMI JOIN page USING(trace_id) GROUP BY trace_id
-          ), services AS (
-            SELECT trace_id,count(DISTINCT service) service_count FROM traces
+            SELECT trace_id,count(*) span_count,bool_or(error) has_error FROM {span_source}
             SEMI JOIN page USING(trace_id) GROUP BY trace_id
           )
-          SELECT to_json(struct_pack(traceId:=r.trace_id,service:=r.service,instance:=r.instance,
+          SELECT payload FROM (
+            SELECT r.start_micros,r.trace_id,to_json(struct_pack(traceId:=r.trace_id,service:=r.service,instance:=r.instance,
             rootName:=r.root_name,startMicros:=r.start_micros,durationMicros:=r.duration_micros,rootSpanId:=r.root_span_id,
-            spanCount:=coalesce(st.span_count,0),serviceCount:=sc.service_count,error:=coalesce(st.has_error,false)))::VARCHAR
-          FROM page r JOIN services sc USING(trace_id) LEFT JOIN stats st USING(trace_id)
-          ORDER BY r.start_micros DESC,r.trace_id DESC
+            spanCount:=coalesce(st.span_count,0),serviceCount:=r.service_count,error:=coalesce(st.has_error,false)))::VARCHAR payload
+            FROM page r LEFT JOIN stats st USING(trace_id)
+            {marker}
+          ) ORDER BY start_micros DESC NULLS LAST,trace_id DESC
         "#,
             root_predicate = self.root_predicate,
             trace_predicate = self.trace_predicate
         );
-        db.json(&sql, &params)
+        let mut items = db.json(&sql, &params)?;
+        // Only a full seed can hide another root. A trailing JSON null (never
+        // a trace object) carries this bit even when no winner was in seed.
+        let full = items.last().is_some_and(Value::is_null);
+        if full {
+            items.pop();
+        }
+        Ok((items, full))
     }
 }
 
 pub fn traces(db: Db<'_>, filter: TraceQuery) -> Result<Value> {
-    let mut items = filter.fetch(db, true)?;
-    if items.len() <= filter.limit {
-        items = filter.fetch(db, false)?;
+    let (mut items, full) = filter.fetch(db, true)?;
+    if full && items.len() <= filter.limit {
+        items = filter.fetch(db, false)?.0;
     }
     let has_more = items.len() > filter.limit;
     items.truncate(filter.limit);
@@ -237,11 +260,14 @@ pub fn trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
             .map(|k| a[k].as_str())
             .cmp(&["service", "instance", "rootSpanId"].map(|k| b[k].as_str()))
     });
-    let spans=db.json(r#"
+    let mut spans=db.json(r#"
         SELECT to_json(struct_pack(service:=service,instance:=instance,spanId:=span_id,parentId:=parent_id,kind:=kind,
           component:=component,name:=name,startMicros:=start_micros,durationMicros:=duration_micros,error:=error,
           tags:=tags_json::JSON))::VARCHAR FROM spans WHERE trace_id=? ORDER BY start_micros,service,instance,span_id
     "#,&params)?;
+    for span in &mut spans {
+        crate::slow_sql::hide_legacy(span);
+    }
     let services=db.json(r#"
         SELECT to_json(struct_pack(service:=service,instance:=instance,language:=language))::VARCHAR FROM (
           SELECT DISTINCT s.service,s.instance,coalesce(p.language,'unknown') language
@@ -266,10 +292,64 @@ pub fn trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
         .unwrap_or(start);
     Ok(Some(
         json!({"traceId":id,"service":service,"spans":spans,"services":services,"roots":roots,
-                    "requestLogsSupported":true,"applicationErrorsSupported":true,
+                    "podMetricsSupported":true,"requestLogsSupported":true,"applicationErrorsSupported":true,
                     "startMicros":start,"durationMicros":end.saturating_sub(start).max(0),
                     "error":spans.iter().any(|s|s["error"]==true)}),
     ))
+}
+
+pub fn span_pod(
+    db: Db<'_>,
+    trace: &str,
+    span: &str,
+    service: &str,
+    instance: &str,
+) -> Result<Option<Value>> {
+    let rows=db.json("SELECT to_json(struct_pack(t:=start_micros,d:=duration_micros,tags:=tags_json::JSON))::VARCHAR
+        FROM spans WHERE trace_id=? AND span_id=? AND service=? AND instance=?",
+        &[text(trace),text(span),text(service),text(instance)])?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let tags = &row["tags"];
+    let Some(uid) = tags["k8s.pod.uid"]
+        .as_str()
+        .filter(|uid| !uid.is_empty() && !uid.contains('/'))
+    else {
+        return Ok(Some(json!({"status":"missing_uid"})));
+    };
+    let start = row["t"].as_i64().context("span start")?;
+    let duration = row["d"].as_i64().context("span duration")?;
+    let from = (start / 1000).saturating_sub(300_000).max(0);
+    let to = start.saturating_add(duration).saturating_add(999) / 1000 + 300_000;
+    // The deployed kubelet profile encodes UID/namespace/pod/cluster/node.
+    let mut sql = String::from(
+        "SELECT DISTINCT instance FROM otlp_metric_points
+        WHERE service='infra.kubernetes' AND timestamp_ms BETWEEN ? AND ?
+        AND metric_name IN ('k8s.pod.cpu.usage','k8s.pod.memory.working_set')
+        AND starts_with(instance,?) AND len(string_split(instance,'/'))=5",
+    );
+    let mut params = vec![int(from), int(to), text(format!("{uid}/"))];
+    for (field, index) in [
+        ("k8s.namespace.name", 2),
+        ("k8s.pod.name", 3),
+        ("k8s.cluster.name", 4),
+        ("k8s.node.name", 5),
+    ] {
+        if let Some(value) = tags[field].as_str() {
+            sql.push_str(&format!(" AND split_part(instance,'/',{index})=?"));
+            params.push(text(value));
+        }
+    }
+    sql.push_str(" LIMIT 2");
+    let targets = db.strings(&sql, &params)?;
+    Ok(Some(match targets.as_slice() {
+        [target] => {
+            json!({"status":"matched","service":"infra.kubernetes","instance":target,"fromMs":from,"toMs":to})
+        }
+        [] => json!({"status":"no_samples"}),
+        _ => json!({"status":"ambiguous"}),
+    }))
 }
 
 pub fn request_logs(db: Db<'_>, trace_id: &str, span_id: &str) -> Result<Value> {
@@ -323,20 +403,26 @@ pub fn metrics_filter(query: &Query) -> Result<(String, Statement)> {
         .to_owned();
     let limit = limit(query, 200, 0, 20_000)?;
     let (from, to) = range(query, "fromMs", "toMs")?;
+    let base = if option(query, "view") == Some("hostOverview") {
+        ensure!(service == "infra.host", "hostOverview requires infra.host");
+        "WHERE metric_name IN ('system.cpu.utilization','system.memory.usage','system.filesystem.usage')"
+    } else {
+        ""
+    };
     let mut sql = r#"
         WITH points AS NOT MATERIALIZED (
           SELECT service,instance,language,timestamp_ms,metric_name,metric_type,value,labels_json,
                  labels_hash AS series_hash, NULL::VARCHAR AS metadata_json, 0::BIGINT AS time_nanos
-          FROM metrics
+          FROM metrics {base}
           UNION ALL
           SELECT service,instance,language,timestamp_ms,metric_name,metric_type,value,labels_json,
                  series_hash,metadata_json,time_nanos
-          FROM otlp_metric_points
+          FROM otlp_metric_points {base}
         ), selected AS (
           SELECT service,instance,coalesce(language,'') lang,timestamp_ms
           FROM points WHERE service=?
     "#
-    .to_owned();
+    .replace("{base}", base);
     let mut params = vec![text(&service)];
     add(
         &mut sql,
@@ -387,10 +473,13 @@ struct MetricPoint<'a> {
     value: Option<serde_json::Number>,
 }
 
-pub fn metrics(db: Db<'_>, service: String, filter: Statement) -> Result<Vec<u8>> {
-    let mut snapshots = db.strings(&filter.sql, &filter.params)?;
-    let truncated = snapshots.len() > filter.limit;
-    snapshots.truncate(filter.limit);
+pub fn encode_metrics(
+    service: String,
+    mut snapshots: Vec<String>,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let truncated = snapshots.len() > limit;
+    snapshots.truncate(limit);
     // Build the legacy wire representation one snapshot at a time. A 24-hour
     // response can contain hundreds of thousands of points.
     let mut body = Vec::with_capacity(snapshots.iter().map(String::len).sum::<usize>() + 128);
@@ -409,6 +498,71 @@ pub fn metrics(db: Db<'_>, service: String, filter: Statement) -> Result<Vec<u8>
     body.push(b'}');
     Ok(body)
 }
+pub fn process_filter(query: &Query) -> Result<Statement> {
+    let limit = limit(query, 50, 1, 100)?;
+    let mut sql = match option(query, "view") {
+        Some("directory") => String::from(
+            "SELECT json_object('service',service,'instance',instance,'lastSeen',last_seen_ms,
+             'language',language,'pid',pid,'host',host,'runtime',runtime)::VARCHAR
+             FROM processes WHERE true"),
+        Some("instances") => String::from(
+            "SELECT json_object('service',service,'instance',instance)::VARCHAR FROM processes WHERE true"),
+        _ => String::from(
+            "SELECT json_object('service',service,'instance',instance,'lastSeen',last_seen_ms)::VARCHAR
+             FROM processes WHERE service IN ('infra.host','infra.kubernetes','infra.redis','infra.kafka',
+             'infra.postgresql','infra.mysql','infra.nginx')"),
+    };
+    let mut params = Vec::new();
+    add(
+        &mut sql,
+        &mut params,
+        " AND service=?",
+        option(query, "service").map(text),
+    );
+    add(
+        &mut sql,
+        &mut params,
+        " AND contains(lower(instance),lower(?))",
+        option(query, "q").map(text),
+    );
+    match (query.get("afterService"), query.get("afterInstance")) {
+        (Some(service), Some(instance)) => {
+            sql.push_str(" AND (service,instance)>(?,?)");
+            params.extend([text(service), text(instance)]);
+        }
+        (None, None) => {}
+        _ => anyhow::bail!("afterService and afterInstance must be supplied together"),
+    }
+    sql.push_str(" ORDER BY service,instance LIMIT ?");
+    params.push(int(limit as i64 + 1));
+    Ok(Statement { sql, params, limit })
+}
+
+pub fn process_page(db: Db<'_>, filter: Statement) -> Result<Value> {
+    let mut rows = db.json(&filter.sql, &filter.params)?;
+    let has_more = rows.len() > filter.limit;
+    rows.truncate(filter.limit);
+    Ok(json!({"targets":rows,"hasMore":has_more}))
+}
+
+pub fn process_detail(db: Db<'_>, service: &str, instance: Option<&str>) -> Result<Value> {
+    let mut sql = String::from("SELECT json_object('service',service,'instance',instance,'lastSeen',last_seen_ms,
+        'language',language,'pid',pid,'host',host,'startedAt',started_at_ms,'source',payload_json::JSON->'source',
+        'environment',payload_json::JSON->'environment','agentVersion',payload_json::JSON->'agentVersion',
+        'maxHeapBytes',payload_json::JSON->'maxHeapBytes','vmOptions',payload_json::JSON->'vmOptions')::VARCHAR
+        FROM processes WHERE service=?");
+    let mut params = vec![text(service)];
+    add(&mut sql, &mut params, " AND instance=?", instance.map(text));
+    sql.push_str(" ORDER BY last_seen_ms DESC,instance LIMIT 1");
+    Ok(json!({"process":db.json(&sql,&params)?.pop()}))
+}
+
+pub fn service_names(db: Db<'_>) -> Result<Value> {
+    Ok(
+        json!({"services":db.strings("SELECT DISTINCT service FROM processes ORDER BY service", &[])?}),
+    )
+}
+
 pub fn processes(db: Db<'_>) -> Result<Value> {
     Ok(json!({"processes":db.json(
         "SELECT json_merge_patch(payload_json,json_object('lastSeen',last_seen_ms))::VARCHAR FROM processes ORDER BY service,instance", &[])?}))
@@ -459,6 +613,105 @@ mod tests {
     }
 
     #[test]
+    fn infrastructure_pages_across_services_without_using_process_payloads() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let db = Db {
+            conn: &conn,
+            remote: false,
+        };
+        db.exec(include_str!("schema.sql"))?;
+        db.exec(
+            "INSERT INTO processes(service, instance, last_seen_ms, payload_json)
+            VALUES ('orders','cache',1,'{}'),('infra.host','Cache_1',3,'{}'),
+                   ('infra.redis','Cache_1',2,'{}'),('infra.redis','cacheX1',4,'{}')",
+        )?;
+        let mut q = Query::from([("limit".into(), "1".into()), ("q".into(), "CACHE_".into())]);
+        let read = |q: &Query| process_page(db, process_filter(q)?);
+        let first = read(&q)?;
+        assert_eq!(
+            first,
+            json!({"targets":[{"service":"infra.host","instance":"Cache_1","lastSeen":3}],"hasMore":true})
+        );
+        q.insert("afterService".into(), "infra.host".into());
+        assert!(process_filter(&q).is_err());
+        q.insert("afterInstance".into(), "Cache_1".into());
+        assert_eq!(
+            read(&q)?,
+            json!({"targets":[{"service":"infra.redis","instance":"Cache_1","lastSeen":2}],"hasMore":false})
+        );
+        q.insert("service".into(), "orders".into());
+        assert_eq!(read(&q)?["targets"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn directory_and_picker_keep_registration_details_out_of_pages() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let db = Db {
+            conn: &conn,
+            remote: false,
+        };
+        db.exec(include_str!("schema.sql"))?;
+        db.exec(r#"INSERT INTO processes(service,instance,last_seen_ms,payload_json)
+            VALUES ('orders','first',1,'{"agentVersion":"1.0","vmOptions":"-Xmx256m","extra":"private"}'),
+                   ('orders','second',2,'{}'), ('worker','first',3,'{}')"#)?;
+        assert_eq!(service_names(db)?["services"], json!(["orders", "worker"]));
+        let mut q = Query::from([
+            ("view".into(), "instances".into()),
+            ("service".into(), "orders".into()),
+            ("limit".into(), "1".into()),
+        ]);
+        let page = process_page(db, process_filter(&q)?)?;
+        assert_eq!(
+            page,
+            json!({"targets":[{"service":"orders","instance":"first"}],"hasMore":true})
+        );
+        q.insert("view".into(), "directory".into());
+        let rows = process_page(db, process_filter(&q)?)?;
+        assert_eq!(rows["targets"][0]["lastSeen"], 1);
+        assert!(rows["targets"][0].get("vmOptions").is_none());
+        let detail = process_detail(db, "orders", Some("first"))?;
+        assert_eq!(detail["process"]["vmOptions"], "-Xmx256m");
+        assert!(detail["process"].get("extra").is_none());
+        assert_eq!(
+            process_detail(db, "orders", None)?["process"]["instance"],
+            "second"
+        );
+        assert!(process_detail(db, "worker", Some("second"))?["process"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn pod_link_requires_identity_and_window() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let db = Db {
+            conn: &conn,
+            remote: false,
+        };
+        db.exec(include_str!("schema.sql"))?;
+        db.exec(r#"INSERT INTO spans VALUES
+            ('trace','orders','one','span','span',NULL,'ENTRY','http','/slow',1000000000,850000,false,'{}')"#)?;
+        let lookup = || span_pod(db, "trace", "span", "orders", "one").map(Option::unwrap);
+        assert_eq!(lookup()?["status"], "missing_uid");
+        db.exec(r#"UPDATE spans SET tags_json='{"k8s.pod.uid":"old"}';
+            INSERT INTO otlp_metric_points
+            SELECT 'infra.kubernetes',target,'unknown',t,t::BIGINT*1000000,'k8s.pod.cpu.usage','gauge',1,'{}','s','{}'
+            FROM (VALUES ('new/ns/orders/c/node',1000000),('old/ns/orders/c/node',1600000)) fixture(target,t)"#)?;
+        assert_eq!(lookup()?["status"], "no_samples");
+        db.exec("INSERT INTO otlp_metric_points SELECT 'infra.kubernetes',target,'unknown',1000000,1000000000000,
+            'k8s.pod.cpu.usage','gauge',1,'{}','s','{}' FROM (VALUES ('old/ns/orders/c/node'),
+            ('old/ns/orders/d/node')) fixture(target)")?;
+        assert_eq!(lookup()?["status"], "ambiguous");
+        db.exec(r#"UPDATE spans SET tags_json='{"k8s.pod.uid":"old","k8s.cluster.name":"c"}'"#)?;
+        let target = lookup()?;
+        assert_eq!(target["instance"], "old/ns/orders/c/node");
+        assert_eq!(target["fromMs"], 700000);
+        assert_eq!(target["toMs"], 1300850);
+        assert!(span_pod(db, "trace", "span", "orders", "another")?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn candidate_fragments_cannot_displace_an_older_matching_root() -> Result<()> {
         let conn = Connection::open_in_memory()?;
         let db = Db {
@@ -477,10 +730,16 @@ mod tests {
             ("limit".into(), "1".into()),
             ("service".into(), "orders".into()),
         ]);
+        let (rows, full) = trace_filter(&q)?.fetch(db, true)?;
+        assert!(full && rows.is_empty());
         let page = traces(db, trace_filter(&q)?)?;
         assert_eq!(page["traces"][0]["traceId"], "b");
         assert_eq!(page["hasMore"], true);
         q.insert("cursor".into(), page["nextCursor"].as_str().unwrap().into());
+        let (rows, full) = trace_filter(&q)?.fetch(db, true)?;
+        assert!(!full);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows, trace_filter(&q)?.fetch(db, false)?.0);
         let last = traces(db, trace_filter(&q)?)?;
         assert_eq!(last["traces"][0]["traceId"], "a");
         assert_eq!(last["hasMore"], false);
@@ -491,6 +750,38 @@ mod tests {
         let matched = traces(db, trace_filter(&q)?)?;
         assert_eq!(matched["traces"][0]["service"], "outer");
         assert_eq!(matched["traces"][0]["spanCount"], 21);
+        assert_eq!(matched["traces"][0]["serviceCount"], 2);
+        assert_eq!(matched["traces"][0]["error"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_stats_include_spans_outside_root_window() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let db = Db {
+            conn: &conn,
+            remote: false,
+        };
+        db.exec(include_str!("schema.sql"))?;
+        db.exec(
+            "INSERT INTO traces VALUES ('x','orders','a','r','order',10,50,false,1,0),
+                    ('x','orders','b','s','retry',20,20,false,1,0);
+                 INSERT INTO spans VALUES
+                    ('x','orders','a','r','r',NULL,'ENTRY','http','order',10,50,false,'{}'),
+                    ('x','orders','b','s','s','r','ENTRY','http','retry',20,20,false,'{}'),
+                    ('x','orders','b','s','sql','s','EXIT','jdbc','db',22,5,true,'{}')",
+        )?;
+        let q = Query::from([("toMicros".into(), "15".into())]);
+        let filter = trace_filter(&q)?;
+        let (rows, full) = filter.fetch(db, true)?;
+        assert!(!full);
+        assert_eq!(rows, filter.fetch(db, false)?.0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["spanCount"], 3);
+        assert_eq!(rows[0]["serviceCount"], 1);
+        assert_eq!(rows[0]["error"], true);
+        let q = Query::from([("toMicros".into(), "5".into())]);
+        assert_eq!(trace_filter(&q)?.fetch(db, true)?, (vec![], false));
         Ok(())
     }
 }

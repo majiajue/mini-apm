@@ -5,6 +5,11 @@ import mini.apm.agent.util.Json;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.RuntimeMXBean;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -24,6 +29,8 @@ final class ProcessInfo {
         b.append("\"instance\":").append(str(Ids.INSTANCE)).append(',');
         b.append("\"language\":\"java\",");
         b.append("\"pid\":").append(ProcessHandle.current().pid()).append(',');
+        String processId = linuxProcessId();
+        if (processId != null) b.append("\"linuxProcessId\":").append(str(processId)).append(',');
         b.append("\"host\":").append(str(Ids.hostname())).append(',');
         b.append("\"user\":").append(str(System.getProperty("user.name", ""))).append(',');
         b.append("\"runtime\":").append(str("java " + System.getProperty("java.version")
@@ -35,6 +42,21 @@ final class ProcessInfo {
         b.append("\"vmOptions\":").append(str(maskedVmOptions(rt)));
         b.append('}');
         return b.toString();
+    }
+
+    // Match the optional Linux sampler without exposing boot or namespace IDs.
+    private static String linuxProcessId() {
+        try {
+            String stat = Files.readString(Path.of("/proc/self/stat"), StandardCharsets.ISO_8859_1);
+            String ticks = stat.substring(stat.lastIndexOf(')') + 2).split(" ")[19];
+            String identity = Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).trim()
+                    + ":" + Files.readSymbolicLink(Path.of("/proc/self/ns/pid"))
+                    + ":" + ProcessHandle.current().pid() + ":" + ticks;
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(identity.getBytes(StandardCharsets.US_ASCII)));
+        } catch (Exception unavailable) {
+            return null;
+        }
     }
 
     private static String maskedVmOptions(RuntimeMXBean rt) {

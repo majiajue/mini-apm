@@ -25,7 +25,7 @@ use prost::Message;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 pub(super) const MAX_RECORDS: usize = 4096;
 const PROTOBUF: &str = "application/x-protobuf";
@@ -177,11 +177,9 @@ async fn store(app: &App, request: Request, signal: Signal, format: Format, gzip
             Signal::Logs => logs(format.decode(&body)?)?,
             Signal::Metrics => crate::otlp_metrics::metrics(format.decode(&body)?)?,
         };
-        let mut normalized = Counter(0);
-        for (_, item) in &items {
-            serde_json::to_writer(&mut normalized, item).map_err(storage)?;
-        }
-        Ok((items, body.len().max(normalized.0), rejected))
+        let size = crate::ingest::normalized_size(body.len(), items.iter().map(|(_, item)| item))
+            .map_err(storage)?;
+        Ok((items, size, rejected))
     })
     .await
     .map_err(storage)??;
@@ -195,17 +193,6 @@ async fn store(app: &App, request: Request, signal: Signal, format: Format, gzip
             .map_err(storage)?;
     }
     Ok(signal.success(format, rejected))
-}
-
-struct Counter(usize);
-impl io::Write for Counter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn attr<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a any_value::Value> {
@@ -279,12 +266,30 @@ fn traces(request: ExportTraceServiceRequest) -> Result<(Vec<Item>, i64), ApiErr
             string(attrs, &["service.instance.id", "host.name"]),
             "unknown",
         );
+        let mut identity = Map::new();
+        for key in [
+            "k8s.cluster.name",
+            "k8s.namespace.name",
+            "k8s.pod.name",
+            "k8s.pod.uid",
+            "k8s.node.name",
+        ] {
+            if let Some(value) = string(attrs, &[key])
+                && !value.is_empty()
+                && value.len() <= 253
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            {
+                identity.insert(key.into(), json!(value));
+            }
+        }
         for scope in resource.scope_spans {
             for span in scope.spans {
                 if items.len() + rejected as usize == MAX_RECORDS {
                     return Err(ApiError::Limit);
                 }
-                if let Some(node) = trace_item(&span, &service, &instance) {
+                if let Some(node) = trace_item(&span, &service, &instance, &identity) {
                     items.push((Kind::OtlpSpan, node));
                 } else {
                     rejected += 1;
@@ -295,7 +300,12 @@ fn traces(request: ExportTraceServiceRequest) -> Result<(Vec<Item>, i64), ApiErr
     Ok((items, rejected))
 }
 
-fn trace_item(span: &Span, service: &str, instance: &str) -> Option<Value> {
+fn trace_item(
+    span: &Span,
+    service: &str,
+    instance: &str,
+    identity: &Map<String, Value>,
+) -> Option<Value> {
     let trace = id(&span.trace_id, 16)?;
     let span_id = id(&span.span_id, 8)?;
     let parent = if span.parent_span_id.is_empty() {
@@ -318,7 +328,7 @@ fn trace_item(span: &Span, service: &str, instance: &str) -> Option<Value> {
         _ => ("INTERNAL", "otlp"),
     };
     let attrs = &span.attributes;
-    let mut tags = Map::new();
+    let mut tags = identity.clone();
     let code = http_status(attrs);
     if let Some(code) = code {
         tags.insert("http.status_code".into(), json!(code));
@@ -330,6 +340,17 @@ fn trace_item(span: &Span, service: &str, instance: &str) -> Option<Value> {
         tags.insert("http.url".into(), json!(path));
     }
     let component = if let Some(db) = string(attrs, &["db.system.name", "db.system"]) {
+        if kind == "EXIT"
+            && db == "redis"
+            && let Some(target) = string(attrs, &["mini_apm.redis.instance"])
+            && !target.is_empty()
+            && target.len() <= 256
+            && target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+        {
+            tags.insert("mini_apm.redis.instance".into(), json!(target));
+        }
         tags.insert("db.system".into(), json!(label(Some(db), "unknown")));
         "db"
     } else if side.starts_with("http-") && code.is_none() && http_method(attrs).is_none() {
@@ -371,6 +392,31 @@ fn trace_item(span: &Span, service: &str, instance: &str) -> Option<Value> {
             .filter(|v| !v.trim().is_empty()),
         "unnamed span",
     );
+    let name = if component == "db" {
+        let query = string(
+            attrs,
+            &[
+                "db.query.text",
+                "db.statement",
+                "db.operation.name",
+                "db.operation",
+            ],
+        )
+        .unwrap_or(&span.name);
+        if kind == "EXIT"
+            && let Some(target) = string(attrs, &[crate::slow_sql::TARGET])
+            && target.len() <= 128
+            && matches!(
+                tags["db.system"].as_str(),
+                Some("postgresql" | "postgres" | "mysql")
+            )
+        {
+            tags.insert(crate::slow_sql::TARGET.into(), json!(target));
+        }
+        crate::slow_sql::sanitize(query, &mut tags, false).unwrap_or(name)
+    } else {
+        name
+    };
     // A stable one-span fragment keeps IDs and replay independent of exporter batch boundaries.
     // The existing query ranks valid parentless spans first after late fragments arrive.
     Some(json!({

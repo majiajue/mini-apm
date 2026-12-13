@@ -1,8 +1,6 @@
 package mini.apm.agent.trace;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
+import java.util.Arrays;
 
 /** 一次方法调用的 span 数据（设计文档 5.4）。 */
 public final class Span {
@@ -16,10 +14,13 @@ public final class Span {
     public final String component;
     public final String name;
     public final long startMicros;
-    public final List<Span> children = new ArrayList<>();
-    public final Map<String, Object> tags = new java.util.LinkedHashMap<>();
+    // Most spans have 2–4 tags. Keep key/value pairs inline in insertion order.
+    Object[] tags = new Object[8];
+    int tagSize;
+    Span caller;
     public long durationMicros;
     public boolean error;
+    int poolWaits;
     /** 埋点目标对象（request/response/连接等），只在本线程内短暂使用，不进 JSON。 */
     public transient Object target;
     transient Object tomcatRequest;
@@ -36,8 +37,15 @@ public final class Span {
     }
 
     public void tag(String k, Object v) {
-        if (v != null) {
-            tags.put(k, v);
+        if (v == null) return;
+        for (int i = 0; i < tagSize; i += 2) {
+            if (k.equals(tags[i])) {
+                tags[i + 1] = v;
+                return;
+            }
         }
+        if (tagSize == tags.length) tags = Arrays.copyOf(tags, tagSize * 2);
+        tags[tagSize++] = k;
+        tags[tagSize++] = v;
     }
 }

@@ -8,7 +8,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.request
 
 
+class DemoServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 10
+
     def do_GET(self):
         if self.path.startswith("/api/health"):
             self._json(200, {"ok": True})
@@ -37,4 +44,4 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     print("[py-demo] listening on http://127.0.0.1:8084/api/py")
-    ThreadingHTTPServer(("127.0.0.1", 8084), Handler).serve_forever()
+    DemoServer(("127.0.0.1", 8084), Handler).serve_forever()

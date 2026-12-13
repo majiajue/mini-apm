@@ -1,0 +1,33 @@
+receivers:
+  kubeletstats:
+    collection_interval: 30s
+    endpoint: "https://${env:K8S_NODE_NAME}:10250"
+    auth_type: serviceAccount
+    ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    metric_groups: [node, pod]
+processors:
+  resource/type:
+    attributes:
+      - key: service.name
+        value: infra.kubernetes
+        action: upsert
+  filter/selected:
+    metrics:
+      include:
+        match_type: strict
+        metric_names:
+          - k8s.node.cpu.usage
+          - k8s.node.memory.working_set
+          - k8s.pod.cpu.usage
+          - k8s.pod.memory.working_set
+  transform/pod:
+    metric_statements:
+      - context: resource
+        statements:
+          - set(attributes["service.instance.id"], Concat([attributes["k8s.pod.uid"], attributes["k8s.namespace.name"], attributes["k8s.pod.name"], attributes["service.instance.id"]], "/")) where attributes["k8s.pod.uid"] != nil
+service:
+  pipelines:
+    metrics:
+      receivers: [kubeletstats]
+      processors: [memory_limiter, filter/selected, resource/identity, resource/type, transform/pod, batch]
+      exporters: [otlphttp]

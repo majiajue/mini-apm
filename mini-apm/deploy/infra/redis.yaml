@@ -1,0 +1,28 @@
+receivers:
+  redis:
+    collection_interval: 30s
+    endpoint: ${env:TARGET_ENDPOINT}
+    password: ${env:TARGET_PASSWORD}
+processors:
+  resource/type:
+    attributes:
+      - key: service.name
+        value: infra.redis
+        action: upsert
+  filter/selected:
+    metrics:
+      include:
+        match_type: strict
+        metric_names:
+          - redis.clients.connected
+          - redis.memory.used
+          - redis.clients.blocked
+          - redis.keyspace.hits
+          - redis.keyspace.misses
+          - redis.keys.evicted
+service:
+  pipelines:
+    metrics:
+      receivers: [redis]
+      processors: [memory_limiter, filter/selected, resource/identity, resource/type, batch]
+      exporters: [otlphttp]

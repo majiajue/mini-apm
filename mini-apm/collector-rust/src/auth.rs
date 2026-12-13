@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use axum::{
-    body::to_bytes,
+    body::{HttpBody, to_bytes},
     extract::{MatchedPath, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header},
     middleware::Next,
     response::{Html, IntoResponse, Response},
 };
@@ -398,6 +398,20 @@ fn denied(code: StatusCode) -> Response {
     response
 }
 
+// Request bodies are not read or decompressed before authorization. HTTP/1
+// clients must not reuse a socket that may still contain the rejected body.
+fn reject_unread(request: &Request, code: StatusCode) -> Response {
+    let mut response = denied(code);
+    if matches!(request.version(), Version::HTTP_10 | Version::HTTP_11)
+        && !request.body().is_end_stream()
+    {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
 pub async fn enforce(
     State(runtime): State<Arc<Runtime>>,
     mut request: Request,
@@ -440,10 +454,10 @@ pub async fn enforce(
         });
     let _audit_permit = if let Some(audit) = runtime.audit.as_ref().filter(|_| record.is_some()) {
         let Ok(permit) = audit.slots.try_acquire() else {
-            return denied(StatusCode::SERVICE_UNAVAILABLE);
+            return reject_unread(&request, StatusCode::SERVICE_UNAVAILABLE);
         };
         if !audit.available() {
-            return denied(StatusCode::SERVICE_UNAVAILABLE);
+            return reject_unread(&request, StatusCode::SERVICE_UNAVAILABLE);
         }
         Some(permit)
     } else {
@@ -464,6 +478,11 @@ pub async fn enforce(
         auth.browser_principal(request.headers())
     };
 
+    let audit_timing = |principal: Option<&Principal>| {
+        principal
+            .and_then(|p| runtime.collectors.get(&p.tenant))
+            .map(|app| app.writer.stats.timing.clone())
+    };
     let mut response = if login {
         let (authenticated, response) = auth.login(request).await;
         actor = authenticated;
@@ -482,31 +501,41 @@ pub async fn enforce(
             if !read
                 && !ingest_path
                 && let Some(record) = &record
-                && record.write(actor.as_ref(), None).await.is_err()
+                && record
+                    .write(actor.as_ref(), None, audit_timing(actor.as_ref()))
+                    .await
+                    .is_err()
             {
-                return denied(StatusCode::SERVICE_UNAVAILABLE);
+                return reject_unread(&request, StatusCode::SERVICE_UNAVAILABLE);
             }
             let Some(app) = actor
                 .as_ref()
                 .and_then(|p| runtime.collectors.get(&p.tenant))
             else {
-                return denied(StatusCode::SERVICE_UNAVAILABLE);
+                return reject_unread(&request, StatusCode::SERVICE_UNAVAILABLE);
             };
             request.extensions_mut().insert(app.clone());
             next.run(request).await
         } else if root && bearer.is_none() && actor.is_none() {
             Html(LOGIN_HTML).into_response()
         } else {
-            denied(if actor.is_none() {
-                StatusCode::UNAUTHORIZED
-            } else {
-                StatusCode::FORBIDDEN
-            })
+            reject_unread(
+                &request,
+                if actor.is_none() {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+            )
         }
     };
     if let Some(record) = &record {
         if record
-            .write(actor.as_ref(), Some(response.status()))
+            .write(
+                actor.as_ref(),
+                Some(response.status()),
+                audit_timing(actor.as_ref()),
+            )
             .await
             .is_err()
         {
@@ -520,4 +549,29 @@ pub async fn enforce(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    #[test]
+    fn rejected_unread_body_closes_only_http1_connections() {
+        for (version, body, close) in [
+            (Version::HTTP_11, Body::from("payload"), true),
+            (Version::HTTP_10, Body::from("payload"), true),
+            (Version::HTTP_11, Body::empty(), false),
+            (Version::HTTP_2, Body::from("payload"), false),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .version(version)
+                .body(body)
+                .unwrap();
+            let response = reject_unread(&request, StatusCode::UNAUTHORIZED);
+            assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+            assert_eq!(response.headers().contains_key(header::CONNECTION), close);
+        }
+    }
 }

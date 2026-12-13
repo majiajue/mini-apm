@@ -63,6 +63,8 @@ def exercise(legacy, receiver, tokens, ca, legacy_port, otlp_port):
         http_call(conn, "POST", "/v1/logs", t["query"], 403, b"", proto_mime)
         http_call(conn, "POST", "/v1/metrics", t["ingest"], 200, b"", proto_mime)
         http_call(conn, "POST", "/v1/traces", t["ingest"], 415, b"{}", "text/plain")
+    # 415 can be returned before consuming the body. The server may close that connection.
+    with closing(receiver()) as conn:
         http_call(conn, "POST", "/v1/traces", t["ingest"], 400, b"\xff", proto_mime)
         assert http_call(conn, "POST", "/v1/traces", t["ingest"], 200, b"", proto_mime) == b""
 
@@ -194,11 +196,11 @@ def exercise(legacy, receiver, tokens, ca, legacy_port, otlp_port):
 
 
 @contextmanager
-def collector(args):
+def collector(args, *, memory_mb=512, threads=4, query_connections=None, docker_host=False):
     output=args.output.resolve()
     output.mkdir(mode=0o700,parents=True)
     certs=output/"tls"
-    fixtures["certificates"](certs)
+    fixtures["certificates"](certs, docker_host=docker_host)
     tokens=fixtures["credentials"](output)
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1",0))
@@ -206,8 +208,10 @@ def collector(args):
     env=dict(os.environ,MINI_TENANT_CONFIG=str(output/"tenants.json"),
              MINI_TLS_CERT_FILE=str(certs/"server.pem"),MINI_TLS_KEY_FILE=str(certs/"server.key"),
              MINI_STORAGE_BACKEND="embedded",MINI_BIND_ADDRESS="127.0.0.1",
-             MINI_OTLP_PORT=str(args.otlp_port),MINI_INGEST_MAX_MIB="1",MINI_DUCKDB_MEMORY_MB="512",
-             MINI_DUCKDB_THREADS="4",MINI_RETENTION_HOURS="0")
+             MINI_OTLP_PORT=str(args.otlp_port),MINI_INGEST_MAX_MIB="1",MINI_DUCKDB_MEMORY_MB=str(memory_mb),
+             MINI_DUCKDB_THREADS=str(threads),MINI_RETENTION_HOURS="0")
+    if query_connections is not None:
+        env["MINI_QUERY_CONNECTIONS"] = str(query_connections)
     if workers := getattr(args, "http_workers", None):
         env["MINI_HTTP_WORKERS"] = str(workers)
     env.pop("MINI_TLS_BUNDLE_DIR",None)

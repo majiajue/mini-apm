@@ -4,6 +4,7 @@ use duckdb::{appender_params_from_iter, types::Value as D};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -171,6 +172,29 @@ fn validate_application_errors(node: &Value) -> Result<()> {
     Ok(())
 }
 
+struct Counter(usize);
+impl io::Write for Counter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Charge the larger representation without allocating another payload buffer.
+pub fn normalized_size<'a>(
+    wire: usize,
+    items: impl IntoIterator<Item = &'a Value>,
+) -> Result<usize> {
+    let mut normalized = Counter(0);
+    for item in items {
+        serde_json::to_writer(&mut normalized, item)?;
+    }
+    Ok(wire.max(normalized.0))
+}
+
 type Row = Vec<D>;
 type Key = Vec<String>;
 
@@ -246,9 +270,9 @@ const SEEN: Table = Table {
     json: None,
 };
 
-pub fn init_writer(db: Db<'_>) -> Result<()> {
+pub fn init_writer(db: Db<'_>) -> Result<bool> {
     if db.remote {
-        return Ok(());
+        return Ok(false);
     }
     for table in [
         &TRACES,
@@ -265,7 +289,21 @@ pub fn init_writer(db: Db<'_>) -> Result<()> {
             table.name, table.columns, table.name
         ))?;
     }
-    db.exec("CREATE TEMP TABLE batch_seen (service VARCHAR,instance VARCHAR,last_seen_ms BIGINT)")
+    db.exec("CREATE TEMP TABLE batch_seen (service VARCHAR,instance VARCHAR,last_seen_ms BIGINT)")?;
+    // Older/imported files may lack our exact uniqueness constraints. Only rely
+    // on the appender to detect replays after checking both primary keys.
+    let keys = db.strings(
+        "SELECT table_name || ':' || array_to_string(constraint_column_names, ',')
+         FROM duckdb_constraints() WHERE database_name=current_database()
+         AND schema_name=current_schema() AND constraint_type='PRIMARY KEY'
+         AND table_name IN ('traces','spans') ORDER BY table_name",
+        &[],
+    )?;
+    Ok(keys
+        == [
+            "spans:trace_id,service,instance,span_id",
+            "traces:trace_id,service,instance,root_span_id",
+        ])
 }
 
 fn value(node: &Value, key: &str) -> D {
@@ -371,7 +409,48 @@ fn insert(rows: &mut BTreeMap<Key, Row>, table: &Table, row: Row) -> Result<()> 
     Ok(())
 }
 
-pub fn write<'a>(db: Db<'_>, tasks: impl Iterator<Item = (Kind, &'a Value)>) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceWrite {
+    Staged,
+    Appended,
+    Fallback,
+}
+
+pub fn write<'a>(
+    db: Db<'_>,
+    tasks: impl Iterator<Item = (Kind, &'a Value)> + Clone,
+    direct: bool,
+    mode: &mut TraceWrite,
+    timing: &crate::timing::Timings,
+) -> Result<()> {
+    let result = db.transaction_timed(Some(timing), |db| {
+        write_rows_for_batch(db, tasks.clone(), direct, mode)
+    });
+    if result.is_err() && *mode == TraceWrite::Fallback {
+        // An appender failure invalidates the whole transaction, including any
+        // trace headers already written. Replay once with full equality checks.
+        return db.transaction_timed(Some(timing), |db| {
+            write_rows_for_batch(db, tasks, false, mode)
+        });
+    }
+    result
+}
+
+fn append_new(db: Db<'_>, table: &Table, rows: impl Iterator<Item = Row>) -> Result<()> {
+    let columns = table.columns.split(',').collect::<Vec<_>>();
+    let mut appender = db.conn.appender_with_columns(table.name, &columns)?;
+    for row in rows {
+        appender.append_row(appender_params_from_iter(row.iter()))?;
+    }
+    Ok(appender.flush()?)
+}
+
+fn write_rows_for_batch<'a>(
+    db: Db<'_>,
+    tasks: impl Iterator<Item = (Kind, &'a Value)>,
+    direct: bool,
+    mode: &mut TraceWrite,
+) -> Result<()> {
     let now = crate::now();
     let mut traces = BTreeMap::new();
     let mut spans = BTreeMap::new();
@@ -572,9 +651,19 @@ pub fn write<'a>(db: Db<'_>, tasks: impl Iterator<Item = (Kind, &'a Value)>) -> 
             Kind::RequestLogs | Kind::ApplicationErrors => unreachable!(),
         }
     }
+    if direct && !traces.is_empty() {
+        *mode = TraceWrite::Fallback;
+        append_new(db, &TRACES, traces.into_values())?;
+        append_new(db, &SPANS, spans.into_values())?;
+        *mode = TraceWrite::Appended;
+    } else {
+        for (table, rows) in [(&TRACES, traces), (&SPANS, spans)] {
+            flush(db, table, rows.into_values(), |db, source| {
+                write_rows(db, table, source)
+            })?;
+        }
+    }
     for (table, rows) in [
-        (&TRACES, traces),
-        (&SPANS, spans),
         (&METRICS, metrics),
         (&OTLP_METRICS, otlp_metrics),
         (&EVENTS, events),
@@ -611,6 +700,14 @@ pub fn write<'a>(db: Db<'_>, tasks: impl Iterator<Item = (Kind, &'a Value)>) -> 
             ))
         },
     )?;
+    if !db.remote && seen.len() == 1 {
+        let (service, instance) = seen.first().unwrap();
+        db.update(
+            "UPDATE processes SET last_seen_ms=? WHERE service=? AND instance=?",
+            &[int(now), text(*service), text(*instance)],
+        )?;
+        return Ok(());
+    }
     flush(
         db,
         &SEEN,
@@ -732,6 +829,66 @@ fn flush(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn direct_append_requires_both_primary_keys() -> Result<()> {
+        for missing in ["traces", "spans", "neither"] {
+            let conn = duckdb::Connection::open_in_memory()?;
+            let db = Db {
+                conn: &conn,
+                remote: false,
+            };
+            db.initialize()?;
+            if missing != "neither" {
+                db.exec(&format!(
+                    "CREATE TABLE old_rows AS SELECT * FROM {missing};
+                     DROP TABLE {missing}; ALTER TABLE old_rows RENAME TO {missing}"
+                ))?;
+            }
+            let direct = init_writer(db)?;
+            assert_eq!(direct, missing == "neither");
+            let node = json!({"service":"demo","instance":"a","traceId":"t","rootSpanId":"s",
+                "spans":[{"spanId":"s","kind":"ENTRY","name":"root","component":"http",
+                 "startMicros":123,"durationMicros":3,"tags":{"name":"中文"}}]});
+            let timing = crate::timing::Timings::default();
+            let mut mode = TraceWrite::Staged;
+            write(
+                db,
+                [(Kind::Trace, &node)].into_iter(),
+                direct,
+                &mut mode,
+                &timing,
+            )?;
+            assert_eq!(
+                mode,
+                if direct {
+                    TraceWrite::Appended
+                } else {
+                    TraceWrite::Staged
+                }
+            );
+            write(
+                db,
+                [(Kind::Trace, &node)].into_iter(),
+                direct,
+                &mut mode,
+                &timing,
+            )?;
+            assert_eq!(
+                mode,
+                if direct {
+                    TraceWrite::Fallback
+                } else {
+                    TraceWrite::Staged
+                }
+            );
+            let status = timing.status();
+            assert_eq!(status["writeRows"]["count"], if direct { 3 } else { 2 });
+            assert_eq!(status["commit"]["count"], 2);
+            assert_eq!(db.strings("SELECT count(*)::VARCHAR FROM traces UNION ALL SELECT count(*)::VARCHAR FROM spans", &[])?, ["1","1"]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn canonical_event_values_are_stable_across_object_order_and_escaping() {

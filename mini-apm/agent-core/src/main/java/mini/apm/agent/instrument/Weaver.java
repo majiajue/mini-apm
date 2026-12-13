@@ -130,7 +130,8 @@ public final class Weaver implements Opcodes {
         } else {
             mv.visitVarInsn(ALOAD, 0);
         }
-        if (args.length == 0) {
+        // Hikari only needs the pool object. Skip boxing the timeout on every borrow.
+        if (args.length == 0 || "hikari".equals(type)) {
             mv.visitInsn(ACONST_NULL);
         } else {
             pushInt(mv, args.length);

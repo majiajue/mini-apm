@@ -266,9 +266,23 @@ impl Db<'_> {
         Ok(self.conn.execute_batch(sql)?)
     }
     pub fn transaction<T>(self, work: impl FnOnce(Self) -> Result<T>) -> Result<T> {
+        self.transaction_timed(None, work)
+    }
+    pub fn transaction_timed<T>(
+        self,
+        timing: Option<&crate::timing::Timings>,
+        work: impl FnOnce(Self) -> Result<T>,
+    ) -> Result<T> {
         self.exec("BEGIN TRANSACTION")?;
-        let result = work(self).and_then(|result| {
-            self.exec("COMMIT")?;
+        let rows = match timing {
+            Some(t) => t.write_rows.measure(|| work(self)),
+            None => work(self),
+        };
+        let result = rows.and_then(|result| {
+            match timing {
+                Some(t) => t.commit.measure(|| self.exec("COMMIT")),
+                None => self.exec("COMMIT"),
+            }?;
             Ok(result)
         });
         if result.is_err() {
@@ -320,6 +334,14 @@ impl Db<'_> {
             let version = db.strings("SELECT schema_version::VARCHAR FROM schema_meta WHERE id=1", &[])?
                 .first().map(|v| v.parse::<u32>()).transpose()?.unwrap_or(0);
             ensure!(version <= 2, "unsupported schema version");
+            db.exec("ALTER TABLE alert_events ADD COLUMN IF NOT EXISTS instance VARCHAR")?;
+            db.exec("ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS instance VARCHAR")?;
+            db.exec("ALTER TABLE alert_events ADD COLUMN IF NOT EXISTS consumer_group VARCHAR")?;
+            db.exec("ALTER TABLE alert_events ADD COLUMN IF NOT EXISTS topic VARCHAR")?;
+            db.exec("ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS consumer_group VARCHAR")?;
+            db.exec("ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS topic VARCHAR")?;
+            db.exec("ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS device VARCHAR")?;
+            db.exec("ALTER TABLE alert_events ADD COLUMN IF NOT EXISTS device VARCHAR")?;
             if version < 2 {
                 crate::alerts::upgrade(db, had_rules)?;
                 db.update("INSERT OR REPLACE INTO schema_meta VALUES (1,2,?)", &[int(crate::now())])?;

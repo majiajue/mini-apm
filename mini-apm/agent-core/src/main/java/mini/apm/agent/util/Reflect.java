@@ -2,90 +2,91 @@ package mini.apm.agent.util;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** 反射工具：方法查找带缓存；任何失败返回 null（探针绝不能因反射拖垮宿主）。 */
+/** Scope accessible members and misses to the actual class, including its defining loader. */
 public final class Reflect {
 
-    private static final Map<String, Method> METHODS = new ConcurrentHashMap<>();
-    private static final Map<String, Boolean> METHOD_MISS = new ConcurrentHashMap<>();
-    private static final Map<String, Field> FIELDS = new ConcurrentHashMap<>();
-    private static final Map<String, Boolean> FIELD_MISS = new ConcurrentHashMap<>();
+    private static final Object[] NO_ARGS = new Object[0];
+
+    private static final class Members {
+        // Probe calls have 0–2 arguments. Avoid building a composite key on every getter.
+        final ConcurrentHashMap<String, Optional<Method>> getters = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, Optional<Method>> oneArg = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, Optional<Method>> twoArgs = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, Optional<Field>> fields = new ConcurrentHashMap<>();
+    }
+
+    // A global map of Method/Field values would keep application loaders alive after redeployment.
+    private static final ClassValue<Members> CACHE = new ClassValue<>() {
+        @Override
+        protected Members computeValue(Class<?> type) {
+            return new Members();
+        }
+    };
 
     private Reflect() {
     }
 
+    public static Object call(Object target, String method) {
+        return call(target, method, NO_ARGS);
+    }
+
     public static Object call(Object target, String method, Object... args) {
-        if (target == null) {
-            return null;
-        }
-        Method m = findMethod(target.getClass(), method, args);
-        if (m == null) {
-            return null;
-        }
+        if (target == null) return null;
         try {
-            return m.invoke(target, args);
-        } catch (Throwable t) {
+            Class<?> type = target.getClass();
+            int arity = args == null ? 0 : args.length;
+            Members members = CACHE.get(type);
+            var methods = switch (arity) {
+                case 0 -> members.getters;
+                case 1 -> members.oneArg;
+                case 2 -> members.twoArgs;
+                default -> null;
+            };
+            Optional<Method> cached = methods == null ? findMethod(type, method, arity) : methods.get(method);
+            if (cached == null) cached = methods.computeIfAbsent(method, k -> findMethod(type, k, arity));
+            return cached.isPresent() ? cached.get().invoke(target, args) : null;
+        } catch (Throwable ignored) {
             return null;
         }
     }
 
     public static Object field(Object target, String name) {
-        if (target == null) {
-            return null;
-        }
-        Class<?> c = target.getClass();
-        String key = c.getName() + "#" + name;
-        if (Boolean.TRUE.equals(FIELD_MISS.get(key))) {
-            return null;
-        }
-        Field f = FIELDS.computeIfAbsent(key, k -> {
-            for (Class<?> k2 = c; k2 != null; k2 = k2.getSuperclass()) {
-                try {
-                    Field fd = k2.getDeclaredField(name);
-                    fd.setAccessible(true);
-                    return fd;
-                } catch (NoSuchFieldException ignored) {
-                } catch (Throwable fatal) {
-                    break;
-                }
-            }
-            FIELD_MISS.put(key, Boolean.TRUE);
-            return null;
-        });
-        if (f == null) {
-            return null;
-        }
+        if (target == null) return null;
         try {
-            return f.get(target);
-        } catch (Throwable t) {
+            Class<?> type = target.getClass();
+            var fields = CACHE.get(type).fields;
+            Optional<Field> cached = fields.get(name);
+            if (cached == null) cached = fields.computeIfAbsent(name, k -> findField(type, k));
+            return cached.isPresent() ? cached.get().get(target) : null;
+        } catch (Throwable ignored) {
             return null;
         }
     }
 
-    private static Method findMethod(Class<?> c, String name, Object[] args) {
-        String key = c.getName() + "#" + name + "/" + (args == null ? 0 : args.length);
-        if (Boolean.TRUE.equals(METHOD_MISS.get(key))) {
-            return null;
-        }
-        if (METHODS.containsKey(key)) {
-            return METHODS.get(key);
-        }
-        // 沿父类链自底向上找“可访问”的声明：JPMS 下非导出包（如
-        // sun.net.www.protocol.http）的具体类不可反射，但其导出父类
-        // （java.net.HttpURLConnection）上的同一方法签名可以
-        for (Class<?> k = c; k != null; k = k.getSuperclass()) {
-            for (Method m : k.getDeclaredMethods()) {
-                if (m.getName().equals(name) && m.getParameterCount() == (args == null ? 0 : args.length)) {
-                    if (m.trySetAccessible()) {
-                        METHODS.put(key, m);
-                        return m;
-                    }
-                }
+    private static Optional<Field> findField(Class<?> type, String name) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            try {
+                Field field = c.getDeclaredField(name);
+                return field.trySetAccessible() ? Optional.of(field) : Optional.empty();
+            } catch (NoSuchFieldException ignored) {
+                // Continue with the parent class.
             }
         }
-        METHOD_MISS.put(key, Boolean.TRUE);
-        return null;
+        return Optional.empty();
+    }
+
+    private static Optional<Method> findMethod(Class<?> type, String name, int arity) {
+        // JPMS may hide the concrete class but expose a superclass declaration
+        // (e.g. sun.net.www.protocol.http vs java.net.HttpURLConnection).
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            for (Method method : c.getDeclaredMethods()) {
+                if (method.getName().equals(name) && method.getParameterCount() == arity
+                        && method.trySetAccessible()) return Optional.of(method);
+            }
+        }
+        return Optional.empty();
     }
 }

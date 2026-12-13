@@ -22,9 +22,17 @@ HERE = Path(__file__).resolve().parent
 helper = runpy.run_path(str(HERE / "benchmark-tenants.py"))
 TENANTS = helper["TENANTS"]
 STATUS = helper["STATUS"]
+QUEUE_FIELDS = ("queueDepthPeak", "queueBytesPeak", "queueCapacity", "queueByteCapacity",
+                "queueDepth", "queueBytes", "failedWrites", "rejectedWrites", "rolledBackBatches")
 CONTENT = helper["JSON_HEADERS"]
 GZIP = helper["GZIP_HEADERS"]
 request, make_trace, verify = (helper[k] for k in ("request", "make_trace", "verify"))
+
+
+def queue_snapshot(status):
+    snapshot = {key: status[key] for key in QUEUE_FIELDS}
+    snapshot.update(helper["storage_diagnostics"](status))
+    return snapshot
 
 
 def write_json(path, value):
@@ -64,19 +72,36 @@ def signed_replacement(args, pki):
 
 
 class Observations:
-    def __init__(self):
+    def __init__(self, directory):
+        self.error_log = directory / "request-errors.jsonl"
+        self.error_counts = Counter()
+        self.last_errors = {}
         self.lock = threading.Lock()
         self.latency = {}
         self.statuses = Counter()
         self.rotation_statuses = Counter()
         self.peers = Counter()
 
-    def record(self, tenant, stream, code, ms, rotation, peer):
+    def record(self, tenant, stream, code, ms, rotation, peer, *, reason=None, index=None):
         key = (tenant, stream)
         with self.lock:
             self.statuses[(*key, code)] += 1
             if code == 200:
                 self.latency.setdefault(key, Counter())[min(math.ceil(ms), 30_000)] += 1
+            else:
+                # Retain a separate allowance around rotation, even after an earlier outage.
+                # No URLs, response text, exception messages, tokens or payloads.
+                bucket = (*key, rotation)
+                self.error_counts[bucket] += 1
+                event = dict(at=datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                             tenant=tenant, stream=stream, code=code, durationMs=round(ms, 3),
+                             rotationWindow=rotation, reason=reason or "HTTP")
+                if index is not None:
+                    event["traceIndex"] = index
+                self.last_errors[key] = event
+                if self.error_counts[bucket] <= 8:
+                    with self.error_log.open("a") as log:
+                        log.write(json.dumps(event) + "\n")
             if rotation:
                 self.rotation_statuses[(*key, code)] += 1
             if peer:
@@ -91,6 +116,8 @@ class Observations:
                 result[name]["responses"][code] = self.statuses[tenant, stream, code]
                 if (tenant, stream, code) in self.rotation_statuses:
                     result[name]["rotationWindow"][code] = self.rotation_statuses[tenant, stream, code]
+            for (tenant, stream), event in self.last_errors.items():
+                result[f"{tenant}/{stream}"]["lastError"] = event
             for (tenant, stream), ms in self.latency.items():
                 rank = math.ceil(sum(ms.values()) * .95)
                 for bucket, count in sorted(ms.items()):
@@ -104,7 +131,7 @@ class Observations:
 def soak(args, directory, process, connect, port, tokens, paths, replacement, test_result):
     old_fingerprint = fingerprint(paths["pki"] / "server.pem")
     new_fingerprint = fingerprint(replacement[0])
-    observed = Observations()
+    observed = Observations(directory)
     start = time.monotonic()
     end = start + args.seconds
     midpoint = start + (args.rotate_after if args.rotate_after is not None else args.seconds / 2)
@@ -114,19 +141,43 @@ def soak(args, directory, process, connect, port, tokens, paths, replacement, te
         "collectorPort": port, "startedAt": started_at.isoformat(timespec="seconds"),
         "plannedRotationAt": (started_at + timedelta(seconds=midpoint-start)).isoformat(timespec="seconds"),
         "plannedEndAt": (started_at + timedelta(seconds=args.seconds)).isoformat(timespec="seconds"),
+        "sampleSeconds": args.sample_seconds, "completionRequested": bool(args.completion_script),
         "writersPerTenant": 2, "readersPerTenant": 2, "traceRatePerTenantTarget": args.rate_per_tenant,
         "isolation": test_result, "oldLeafSha256": old_fingerprint, "newLeafSha256": new_fingerprint,
     }
     write_json(directory / "progress.json", state)
-    stamp = time.time_ns() // 1000
     halt = threading.Event()
     rss_peak = 0.0
     rss_samples = 0
     peak = {}
+    samples = {tenant: {"ok": 0, "failures": 0} for tenant in TENANTS}
+    state["statusSamples"] = samples
 
-    def run_request(conn, tenant, stream, method, endpoint, token, body=None, headers=None, fresh=False):
+    def sample(tenant):
+        # Keep the status monitor separate from the actual trace-list workload.
+        # A missed sample must not tear down a running collector or erase evidence.
+        stats = samples[tenant]
+        try:
+            with closing(connect(timeout=2)) as conn:
+                response, raw, _ = request(conn, "GET", STATUS + "?light=true", tokens[tenant]["query"])
+            if response == 200:
+                queue = json.loads(raw)
+                if queue["tenant"] != tenant:
+                    raise RuntimeError("mismatched tenant during status sample")
+                peak[tenant] = queue_snapshot(queue)
+                stats["ok"] += 1
+                return
+            reason = "HTTP " + str(response)
+        except (OSError, http.client.HTTPException) as exc:
+            reason = type(exc).__name__
+        stats["failures"] += 1
+        stats.update(lastError=reason, lastFailureAt=datetime.now().astimezone().isoformat(timespec="seconds"))
+        with (directory / "status-errors.jsonl").open("a") as log:
+            log.write(json.dumps(dict(tenant=tenant, reason=reason, at=stats["lastFailureAt"])) + "\n")
+
+    def run_request(conn, tenant, stream, method, endpoint, token, body=None, headers=None, fresh=False, index=None):
         before = time.monotonic()
-        digest = None
+        digest = reason = None
         try:
             if fresh:
                 conn.connect()
@@ -134,12 +185,12 @@ def soak(args, directory, process, connect, port, tokens, paths, replacement, te
                 digest = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
             code, reply, _ = request(conn, method, endpoint, token, body, headers)
             if code == 200 and method == "POST" and endpoint.startswith("/v1/") and reply != b"ok":
-                code = 598
-        except (OSError, http.client.HTTPException):
+                code, reason = 598, "InvalidAcknowledgement"
+        except (OSError, http.client.HTTPException) as exc:
             conn.close()
-            code = 599
+            code, reason = 599, type(exc).__name__
         observed.record(tenant, stream, code, (time.monotonic() - before) * 1000,
-                        abs(before-midpoint) <= 30, digest)
+                        abs(before-midpoint) <= 30, digest, reason=reason, index=index)
         return code
 
     def writer(tenant, shard):
@@ -153,11 +204,11 @@ def soak(args, directory, process, connect, port, tokens, paths, replacement, te
                 if halt.is_set() or time.monotonic() >= end:
                     break
                 data = make_trace(index, time.time_ns()//1000 - index*1000, 8)
-                code = run_request(conn, tenant, "ingest", "POST", "/v1/traces", token, data, GZIP)
+                code = run_request(conn, tenant, "ingest", "POST", "/v1/traces", token, data, GZIP, index=index)
                 if code == 200 and index % 8 < 2:
                     _, access, error = helper["objects"](index, time.time_ns()//1000-index*1000, tenant)
                     for group, endpoint, row in helper["send_logs"](conn, token, access, error):
-                        run_request(conn, tenant, group, "POST", endpoint, token, row, CONTENT)
+                        run_request(conn, tenant, group, "POST", endpoint, token, row, CONTENT, index=index)
                 index += 2
                 tick = max(tick + pause, time.monotonic())
 
@@ -194,19 +245,12 @@ def soak(args, directory, process, connect, port, tokens, paths, replacement, te
                     rss_peak = max(rss_peak, int(rss.strip())/1024)
                     rss_samples += 1
                     for tenant in TENANTS:
-                        with closing(connect()) as conn:
-                            response, raw, _ = request(conn, "GET", STATUS, tokens[tenant]["query"])
-                        if response != 200:
-                            raise RuntimeError("status sample rejected during soak")
-                        queue = json.loads(raw)
-                        peak[tenant] = {key:queue[key] for key in
-                            ("queueDepthPeak","queueBytesPeak","queueCapacity","queueByteCapacity",
-                             "queueDepth","queueBytes","failedWrites","rejectedWrites","rolledBackBatches")}
+                        sample(tenant)
                     state.update(elapsedSeconds=round(now-start,2), peakRssMiB=rss_peak,
                                  rssSamples=rss_samples, queues=peak)
                     state["streams"], state["tlsPeers"] = observed.result()
                     write_json(directory / "progress.json", state)
-                    sample_next = now + args.sample_seconds
+                    sample_next = time.monotonic() + args.sample_seconds
                 time.sleep(min(.2, max(0,end-time.monotonic())))
         finally:
             halt.set()
@@ -220,20 +264,34 @@ def soak(args, directory, process, connect, port, tokens, paths, replacement, te
         if result != new_fingerprint:
             raise RuntimeError("new certificate not active on a fresh connection after rotation")
         assert state["tlsPeers"].get(f"{tenant}/query-fresh/{new_fingerprint}",0)
-        with closing(connect()) as conn:
+        # Only at the end do we need exact distinct counts across the entire run.
+        with closing(connect(timeout=120)) as conn:
             response, raw, _ = request(conn,"GET",STATUS,tokens[tenant]["query"])
         assert response==200
         counts=json.loads(raw)
         assert counts["tenant"]==tenant
-        assert counts["counts"]["traces"] == 2 + state["streams"][f"{tenant}/ingest"]["responses"].get(200,0)
-        assert counts["counts"]["spans"] == 8 * counts["counts"]["traces"]
-        for group in ("requestLogs","applicationErrors"):
-            stream=state["streams"].get(f"{tenant}/{group}",{})
-            assert counts["counts"][group] == 2 + stream.get("responses",{}).get(200,0)
-        peak[tenant]={key:counts[key] for key in peak[tenant]}
+        # A response can be lost after a commit. Report discrepancies for
+        # both tenants, keep the gate closed and still run the final 500 check.
+        def acknowledged(stream):
+            return 2 + state["streams"].get(f"{tenant}/{stream}", {}).get("responses", {}).get(200, 0)
+
+        expected_counts = dict(traces=acknowledged("ingest"), spans=8 * acknowledged("ingest"),
+                               requestLogs=acknowledged("requestLogs"),
+                               applicationErrors=acknowledged("applicationErrors"))
+        state.setdefault("countDeltas", {})[tenant] = {
+            key: counts["counts"][key] - value for key, value in expected_counts.items()
+        }
+        peak[tenant] = queue_snapshot(counts)
+        state.setdefault("finalCounts", {})[tenant] = counts["counts"]
     state.update(phase="load-finished", elapsedSeconds=round(time.monotonic()-start,2),
                  endedAt=datetime.now().astimezone().isoformat(timespec="seconds"), queues=peak)
-    state["loadPassed"] = all(set(row["responses"]) == {200} for row in state["streams"].values()) and all(
+    state["statusPassed"] = all(item["ok"] > 0 and not item["failures"] for item in samples.values())
+    expected = {f"{tenant}/{stream}" for tenant in TENANTS for stream in
+                ("ingest", "requestLogs", "applicationErrors", "query-fresh", "query-keepalive")}
+    state["countsPassed"] = all(not any(delta.values()) for delta in state["countDeltas"].values())
+    state["loadPassed"] = state["countsPassed"] and set(state["streams"]) == expected and all(
+        set(row["responses"]) == {200} and row["rotationWindow"].get(200, 0)
+        for row in state["streams"].values()) and all(
         not any(table[x] for x in ("queueDepth","queueBytes","failedWrites","rejectedWrites","rolledBackBatches"))
         for table in peak.values())
     write_json(directory / "progress.json", state)
@@ -242,7 +300,6 @@ def soak(args, directory, process, connect, port, tokens, paths, replacement, te
 
 def run(args):
     directory = args.output.resolve()
-    directory.mkdir(mode=0o700, parents=True)
     pki = directory / "pki"
     helper["certificates"](pki)
     replacement = signed_replacement(args, pki)
@@ -259,8 +316,8 @@ def run(args):
         sock.bind(("127.0.0.1",0))
         port=sock.getsockname()[1]
     trust=ssl.create_default_context(cafile=str(paths["ca"]))
-    def connect():
-        return http.client.HTTPSConnection("127.0.0.1",port,timeout=10,context=trust)
+    def connect(timeout=10):
+        return http.client.HTTPSConnection("127.0.0.1",port,timeout=timeout,context=trust)
     with (directory/"collector.log").open("ab") as log:
         process=subprocess.Popen([args.binary.resolve(),str(port),directory],env=env,stdout=log,stderr=log)
         try:
@@ -289,7 +346,26 @@ def run(args):
         state["real500ExitCode"]=receipt.returncode
     state["phase"]="finished"
     write_json(directory/"result.json",state)
-    return state["loadPassed"] and not state.get("real500ExitCode",0)
+    write_json(directory/"progress.json", state)
+    return state["loadPassed"] and state["statusPassed"] and not state.get("real500ExitCode",0)
+
+
+def run_with_receipt(args):
+    # Never replace an existing run, including when output.mkdir rejects it.
+    args.output.mkdir(mode=0o700, parents=True)
+    progress = args.output / "progress.json"
+    write_json(progress, {"phase": "starting", "pid": os.getpid()})
+    try:
+        return run(args)
+    except (Exception, KeyboardInterrupt) as exc:
+        if progress.exists():
+            state = json.loads(progress.read_text())
+            if state.get("pid") == os.getpid() and state.get("phase") != "finished":
+                state.update(phase="failed", error=type(exc).__name__,
+                             failedAt=datetime.now().astimezone().isoformat(timespec="seconds"))
+                write_json(progress, state)
+                write_json(args.output / "result.json", state)
+        raise
 
 
 if __name__=="__main__":
@@ -306,4 +382,4 @@ if __name__=="__main__":
     if (args.seconds<12 or not 1<=args.rate_per_tenant<=100 or args.sample_seconds<1
             or (args.rotate_after is not None and not 2<=args.rotate_after<=args.seconds-6)):
         parser.error("invalid duration, trace rate, rotation time or sample interval")
-    raise SystemExit(0 if run(args) else 1)
+    raise SystemExit(0 if run_with_receipt(args) else 1)

@@ -32,7 +32,7 @@ def private_text(path, content):
         file.write(content)
 
 
-def certificates(directory):
+def certificates(directory, *, docker_host=False):
     """Create private, disposable credentials with a CA for verified loopback TLS."""
     directory.mkdir(mode=0o700)
     config = directory / "openssl.cnf"
@@ -46,8 +46,7 @@ keyUsage = critical,keyCertSign,cRLSign
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost,IP:127.0.0.1
-""")
+subjectAltName = DNS:localhost,IP:127.0.0.1""" + (",DNS:host.docker.internal" if docker_host else "") + "\n")
     commands = (
         ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "30",
          "-subj", "/CN=mini-apm loopback validation CA", "-config", "openssl.cnf", "-extensions", "ca",
@@ -215,6 +214,12 @@ def verify(conn, tokens, audit_path, origin):
     return summary
 
 
+def storage_diagnostics(status):
+    # Older binaries do not expose every timing field.
+    return {key: status[key] for key in ("storageTiming", "telemetryTiming", "committedWithoutReceiver", "queryCoalescing", "largeResponses")
+            if key in status}
+
+
 def workload(args, proc, connection, tokens, baseline):
     records = []
     begin = time.monotonic()
@@ -315,6 +320,7 @@ def workload(args, proc, connection, tokens, baseline):
         summary["storage"] = {key:after[key] for key in
             ("counts","queueDepth","queueDepthPeak","queueCapacity","queueBytes","queueBytesPeak",
              "queueByteCapacity","failedWrites","rejectedWrites","rolledBackBatches","ingest")}
+        summary["storage"].update(storage_diagnostics(after))
         for group in (*WRITE_GROUPS, "spans"):
             multiplier = 8 if group == "spans" else 1
             accepted = summary["traces" if group == "spans" else group]["ok"]

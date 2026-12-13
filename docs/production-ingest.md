@@ -90,7 +90,48 @@ export MINI_TENANT_CONFIG=/run/secrets/apm-tenants.json
 collector-rust/target/release/mini-apm-collector 7072 data/collector-rust
 ```
 
+若要把可执行文件和运行库一起迁移，在新的 shell 中使用下面的离线打包方式。不要沿用上例指向构建目录的 RUSTFLAGS。脚本只接受新目录，运行时从可执行文件所在目录加载 macOS 的 `libduckdb.dylib` 或 Linux 的 `libduckdb.so`。请使用与目标系统及架构匹配的 DuckDB v2.0.1 发布库，限制目录写入权限。部署时整体复制，另行配置证书、租户和持久化数据路径。构建与运行均无需依赖临时目录中的库。
+
+```bash
+DUCKDB_LIB_DIR=/absolute/path/to/duckdb-shared-libs bash scripts/package-rust.sh dist/collector-local
+# 配置上述 TLS 和租户环境变量后执行
+dist/collector-local/mini-apm-collector 7072 data/collector-rust
+```
+
 7072 默认监听 `127.0.0.1:7072`，在进程内终止 TLS，要求证书链和私钥，握手超时 5 秒。为客户端实际使用的 DNS 名称或 IP 签发证书，将签发 CA 配置到客户端信任链。Java 可给探针所在 JVM 配置 `javax.net.ssl.trustStore`，Node.js 可设 `NODE_EXTRA_CA_CERTS`，Python 探针和日志脚本可设 `MINI_COLLECTOR_CA_FILE`，日志脚本也支持 `--ca-file`。部署私钥和租户配置文件时仅授权给 Collector 运行账号。固定文件模式下，证书和凭据更新后依序重启进程。
+
+### 告警队列与写入耗时
+
+Rust 内嵌模式每租户默认增加一个连接，供自动和人工评估、规则编辑与删除、事件确认和静默管理串行使用。设置 `MINI_ALERT_QUEUE_CAPACITY=8` 表示最多同时执行 1 项、等待 8 项，等待数可设为 1 至 256。它不改变遥测队列容量，也不增加 DuckDB 的内存预算。告警和上报仍会竞争 CPU、内存和磁盘。内存紧张或查询延迟上升时可设为 0，重启后回到共用写队列。Quack 固定共用写队列。
+
+人工评估需要包含刚上报的数据时，先等待上报成功响应。评估只看事务开始时已提交的样本。独立队列满或超过 `MINI_WRITE_TIMEOUT_MS` 时，管理请求返回 503 和 `Retry-After: 1`。等待连接时超时的任务会取消，已派发的事务仍可能提交，重试修改前先查规则、事件或静默状态。后台评估共用这些席位，繁忙时可能跳过当轮。
+
+在「系统与存储」刷新，或按租户读取 `GET /api/system/status`。计数与峰值从本次进程启动开始统计。只轮询队列时建议使用 `GET /api/system/status?light=true`，沿用查询鉴权与审计，省去读取 DuckDB 和文件大小。此响应省略 `counts`、`fileSizeBytes`、`walSizeBytes`，不能用于判定数据库可读性。未设置该参数或传入 `false` 时保留完整查询。
+
+内嵌模式启动时核对链路与节点表主键。键定义符合预期时，写线程优先直接追加两表。任一表追加失败则先回滚整批，再用原有临时表路径检查重复内容。完全一致的重传返回成功，内容冲突整批失败。确认提交前不会提前返回成功。旧库缺少主键和 Quack 不使用直接追加路径。
+
+- `traceAppendBatches` 记录包含链路且直接追加成功提交的批数。`traceFallbackBatches` 记录追加失败后回到完整冲突检查的批数，包含正常重传和最终失败的批次。`rolledBackBatches` 仍统计最终失败的逻辑批次。
+
+- `telemetryBatches` 记录提交成功的遥测批次数。`telemetryTiming` 的 `lastWaitUs`、`maxWaitUs` 从批内首个请求入队计至开始执行，包含合批等待。`lastRunUs`、`maxRunUs` 计到事务提交或回滚，单位都是微秒。排队时间和执行时间分别更新，各自的最大值可能来自不同批次。
+- `alertExecution.mode=isolated` 时，同名耗时字段对应单次告警操作。`pending` 和 `pendingPeak` 含正在执行的任务，上限为 `waitCapacity + 1`。`committed`、`failed` 反映事务结果，`rejected` 为席位耗尽次数，`timedOut` 为调用超时次数，超时与事务结果可能重叠。
+- 原有 `totalWrites`、`failedWrites`、`rejectedWrites` 等统计原写队列，包含清理，独立队列单列。`mode=shared` 时告警操作也计入原写队列，页面仅显示遥测批次耗时和共用队列计数。
+
+### 分阶段定位超时
+
+用租户的只读凭据查询 `GET /api/system/status?light=true`。Rust 的完整状态也返回相同字段。新版双租户压测把这些统计放在 `tenants.<租户>.storage`，持续换证测试放在 `queues.<租户>`。
+
+| `storageTiming` 字段 | 起止范围 |
+| --- | --- |
+| `writeRows` | 遥测事务开始后处理数据行，包含直接追加或临时表检查。回退重试会再计一次 |
+| `commit` | 每次实际执行 COMMIT 的耗时，包含返回错误的尝试 |
+| `queryWait` | 进入查询准入到阻塞任务开始，包含等待读连接和线程。未开始的查询不计入 |
+| `queryRun` | 从读会话执行到生成响应，包含结果转换，不含 HTTP 传输 |
+| `auditWait` | 审计记录入队到专用线程开始处理 |
+| `auditWrite` | 追加一行及按需同步文件的耗时。仅有确定租户的记录参与两个审计阶段的统计 |
+
+各阶段从进程启动起独立累计。用 `count` 看完成次数，`lastUs`、`maxUs` 看最近耗时和峰值（微秒），`maxAtMs` 看峰值结束时间。耗时达到 `slowThresholdUs`（1 秒）就累计到 `slowCount`。`lastSlowAtMs` 为最近一次慢操作结束时间。时间戳为 Unix 毫秒，0 表示暂无记录。阶段峰值可能来自不同请求，不能相加。轻量查询跳过数据库，仍等待自身审计确认，当前请求的审计耗时要到后续采样才能看到。
+
+对照 `request-errors.jsonl` 的出错时间和前后采样的慢操作计数，先判断是等待还是执行。顶层 `committedWithoutReceiver` 按遥测请求计数，表示事务成功后收集端内部已无人接收写入结果。HTTP 发送途中也可能丢失响应，此时计数可为零。仍需按租户核对最终入库条数和客户端回执。
 
 ### 证书热轮换
 
@@ -137,6 +178,8 @@ Quack 支持单租户试点，通过 `MINI_STORAGE_BACKEND`、`MINI_QUACK_URI`�
 | `query` | 控制台与只读 `GET /api/*` |
 | `admin` | 只读查询及告警变更、评估和数据清理 |
 
+上报鉴权在读取和解压请求体之前执行。HTTP/1 请求被提前拒绝且请求体尚未读完时，Rust 服务端返回 `Connection: close`。客户端应使用新连接发送下一次请求。HTTP/2 响应不带此头。
+
 探针与 API 客户端发送 `Authorization: Bearer <token>`。Java 探针可用 `agent.conf` 的 `collector.token.file`，相对路径以 agent 目录为准。三种探针均支持 `MINI_INGEST_TOKEN_FILE`，两个日志脚本也支持 `--token-file`。缺少或无效凭据返回 401，有效令牌权限不足返回 403。采集脚本在上述错误时退出并保留已确认游标，更新配置后重新启动。令牌从文件读入后生效，轮换时重启相应进程。
 
 控制台使用查询或管理令牌登录，换取 1 小时的 Secure、HttpOnly、SameSite=Strict 会话。路由以 Bearer 或会话绑定的租户为准，URL、请求头和数据正文不参与租户选择。自定义回环测试端口可沿用旧的三文件配置，供离线工具和旧协议回归使用。
@@ -146,6 +189,8 @@ Quack 支持单租户试点，通过 `MINI_STORAGE_BACKEND`、`MINI_QUACK_URI`�
 默认路径为数据目录中的 `audit.jsonl`，也可用 `MINI_AUDIT_LOG` 指向单独的受保护、持久卷。审计记录登录与退出结果、API 查询、管理请求及权限拒绝，包含时间、关联请求 ID、所属租户、凭据 ID、角色、路由模板、方法与状态。客户端可用响应头 `X-APM-Request-ID` 关联。记录使用路由模板并省略令牌、Cookie、查询参数、日志正文和响应。
 
 管理操作在执行前同步落盘意图，完成后按相同请求 ID 同步落盘结果。进程中断时保留意图，可据此复查是否已提交。查询在返回前追加到文件，数据库写入与审计文件各自独立，突发断电可能丢失尚未刷盘的查询尾部。审计故障会拒绝新的登录、查询和管理操作。部署时监控容量，通过进程管理器轮换并向独立审计存储发送日志。该本地文件的访问和保留由宿主机管理。
+
+本地文件使用一个专用写线程，最多同时处理 128 个需要审计的请求，队列上限 128 条。超限时返回 503。客户端断开不撤回已入队的记录。文件写入或同步失败后，待确认请求失败，修复磁盘问题后需重启进程。各租户共用审计文件，慢盘仍可能同时拖慢多个租户。
 
 集中归档由独立进程流式读取已完整写入的审计行。对每个连续字节段计算 SHA-256，写入前一段的摘要和当前段字节范围。使用带版本控制和 Object Lock 的独立 S3 桶。每次提交使用条件创建并为版本设置 COMPLIANCE 保留期。核实版本 ID、锁定模式、保留截止时间、摘要和长度后再推进游标。远端失败时保留待确认段并重试。可用 `--verify-only` 从首段检查到已确认的游标和版本。 [S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)
 
@@ -175,13 +220,28 @@ python3 scripts/benchmark-tenants.py \
 
 持续 24 小时且在中点换证的本地验收使用 `benchmark-rotation-soak.py`。它在独立端口和数据库使用同一版 Collector，默认每租户 12 条链路/秒。轮换窗口会同时记录保持连接的上报、新连接查询及证书指纹。进度写入 `progress.json`，完成后写入 `result.json`。指定 `--completion-script` 可在负载结束后启动实际应用的错误关联复验。生产证书和外部归档的验收使用实际域名及目标桶独立开展。
 
+轮询使用轻量状态接口，结束后用完整计数核对两个租户的数据。状态超时或非 200 响应写入 `status-errors.jsonl`，下一周期重新连接，不中止业务流。任何漏采都会使 `statusPassed=false` 且脚本最终返回非零。另看 `loadPassed`、换证窗口各流的响应、证书指纹和 `real500ExitCode`（若已配置收尾脚本）。异常退出时脚本尽量写入 `phase=failed`，遇到进程被强制终止仍需核对实际进程与最终回执。测试需要支持证书用途和地址校验的 OpenSSL，可用 `--openssl /path/to/openssl` 明确指定。
+
 ```bash
 python3 scripts/benchmark-rotation-soak.py \
   --binary collector-rust/target/release/mini-apm-collector \
   --output logs/tenant-soak --seconds 86400 --rotate-after 43200
 ```
 
-### OTLP/HTTP 接入
+在运行压测的主机上执行 `python3 scripts/inspect-rotation-soak.py logs/tenant-soak`。只读进度和回执，POSIX 系统还检查本机压测进程和收集端 PID 是否存在。收尾阶段允许收集端已退出。未取得回执时返回 2 表示仍待确认，进程消失或超过 5 分钟且超过 3 个采样间隔无更新时返回 1。长查询、休眠或复制到其他主机可能影响判断，PID 也可能被复用。仅完整回执中负载、计数、状态及已配置的收尾检查均通过才返回 0。验收失败或文件不可读返回 1。脚本不会改写进度或续跑中断的任务。
+
+长测中 `598` 表示上报请求收到了 200 但正文不符合预期，`599` 用于客户端通信异常。查看 `request-errors.jsonl` 的 `reason` 可区分实际 HTTP 响应、回执格式错误与通信异常类型。每租户每个流分别保存换证计划时刻前后 30 秒内、窗口外的前 8 条，累计计数及每流的 `lastError` 持续更新。只有模拟写入才带 `traceIndex`，对应该脚本生成的链路序号。日志不写入异常消息、URL、请求体或令牌。
+
+`countDeltas` 按租户记录实际计数减去预期计数。预期值含预检和收到成功回执的条数，每条模拟链路有 8 个节点。正差可能来自提交后客户端未收到回执，负差需排查确认后数据缺失。任何差异都使 `countsPassed` 与 `loadPassed` 为 false。即使最终记录完整，出现通信异常仍无法通过零中断验收。计数差异不会阻止脚本继续核对另一租户和调用已配置的收尾脚本。`phase=finished` 只表示流程走完。
+
+用下面的命令复现提交后回执丢失和查询连接中断。该测试使用模拟收尾回调，并检查验收结果确实判负。
+
+```bash
+python3 scripts/check-rotation-errors.py --binary collector-rust/target/release/mini-apm-collector \
+  --output "$(mktemp -d)/rotation-errors" --openssl /path/to/openssl
+```
+
+## OTLP/HTTP 接入
 
 给 Rust Collector 设置 `MINI_OTLP_PORT=4318` 可在同一进程开启独立的 HTTPS 接收端口。OTLP 端口需要已配置的 TLS 证书和鉴权，沿用原实例的租户和存储配置。用所属租户的上报凭据发送 Bearer 请求。控制台和既有探针入口继续使用 Collector 主端口。
 
@@ -201,6 +261,96 @@ python3 scripts/check-otlp.py \
   --output /tmp/mini-apm-otlp-check --otlp-port 4318
 ```
 
+
+### 慢 SQL 与链路定位
+
+1. Java 应用加载当前探针并指向 Rust Collector。或用 OTLP/HTTP SDK 发送数据库 `CLIENT` Span，设置 `db.system.name` 与 `db.query.text`。也识别 `db.system` 和 `db.statement`。优先在应用侧提供参数化模板，避免把敏感字面量传出业务进程。缺少模板时依次尝试操作名和 Span 名，只有操作名时只能按粗粒度统计。
+2. 在 **总览大盘** 选择服务和时间范围，打开 **慢 SQL**。按 P95 展示前 12 组，显示已上报的调用数、错误数、平均和最大耗时。每组显示数据库类型与指纹前 10 位。`…` 表示隐藏的标识符，`?` 表示值、占位符或未识别的词法单元。排行榜不设固定慢查询门槛。
+3. 点 **最慢链路** 定位具体 Span。点 **查看调用**，设置最短耗时（整数毫秒）或勾选 **只看错误**。列表复用当前总览时间窗，按耗时降序分页。浏览器后退保留已展开的筛选结果。展开明细时暂停总览定时刷新，收起后恢复。
+4. 接收端在写队列前替换新 JDBC 与已识别 SQL Span 的名称和标签。驱动 URL、参数和 SQL 节点异常原文可能包含数据，所以该节点只保留结构、指纹、数据库类型、错误标记以及可用的行数、数据库实例别名或 Pod 身份。HTTP 异常与独立应用日志沿用各自的采集规则。此处理不清理其他字段、旧磁盘数据或 Java Collector。升级前 JDBC 记录在 Rust 慢 SQL 与详情中显示为 JDBC，按原名称摘要分组。跨版本重放相同 ID 且内容变化时仍受写入冲突检查。
+5. 结构归类使用有长度限制的词法规则。Java 侧最多读取模板前 256 个字符，Rust 处理前 4096 个 UTF-8 字节。不同写法可能分组不同，长公共前缀、引用标识符或缺失模板可能合并。该视图反映应用侧 Span 耗时，不能据此推断数据库内部执行时间、执行计划或某台数据库主机。
+
+#### 从 SQL 查看数据库指标
+
+先按[基础设施配置](../mini-apm/deploy/infra/README.md)为每个目标启动独立采集器。示例中 PostgreSQL 采集器的 `MINI_INSTANCE` 设为 `orders-db`，MySQL 设为 `stock-db`。Java 探针的 `agent.conf` 添加以下映射，重启应用即可生效。
+
+```properties
+jdbc.target.orders-db=jdbc:postgresql://pg.internal:5432/orders
+jdbc.target.stock-db=jdbc:mysql://mysql.internal:3306/stock
+```
+
+配置值使用单主机地址和数据库名，不含用户名、密码或查询串。主机名、端口写法、库名与应用 JDBC URL 去除 `?` 及后续选项后的文本完全相同。主机名和库名只接受 ASCII 字母、数字、点、下划线和连字符。没有映射、同一地址对应多个别名或反射读不到地址时，仍可查 SQL，但没有指标链接。映射描述应用配置的逻辑目标，不能识别代理背后的物理节点或运行中切换的库。
+
+OTLP 可在数据库 `CLIENT` Span 显式设置 `mini_apm.db.instance`。仅使用不含敏感信息的实例别名，以字母或数字开头，最多 128 个 ASCII 字母、数字、点、下划线或连字符。同租户同类型的不同采集目标必须使用不同别名。
+
+在 **慢 SQL → 查看调用** 或 **调用链 → SQL 节点 → 详情** 点击 **数据库指标**，查看调用开始前 5 分钟至结束后 5 分钟的指标。若无数据，检查租户、别名以及采集器是否覆盖该时段。浏览器后退可继续看之前筛选的调用。
+
+#### 从数据库反查应用 SQL
+
+在 **基础设施 → PostgreSQL 或 MySQL → 目标实例** 查询故障时段，点 **关联 SQL**。列表按该实例内的 P95 排序。可输入应用服务全名，点 **查看调用** 筛选错误和最短耗时，或点 **最慢链路** 查看调用上下文。浏览器后退保留筛选。展开后暂停自动刷新，收起后恢复。这里反映上报的应用调用，缺采样、地址映射或客户端 Span 时不能推断数据库没有流量。
+
+API 使用租户的查询凭证。示例查询订单库最近一小时的 SQL 指纹，取返回的时间窗、目标、服务和指纹查询单次调用。
+
+```text
+GET /api/sql/groups?dbSystem=postgresql&dbInstance=orders-db&service=checkout
+GET /api/sql/calls?dbSystem=postgresql&dbInstance=orders-db&service=checkout&fingerprint=<摘要>&fromMs=<开始>&toMs=<结束>
+```
+
+两种查询都可以用 `nextCursor` 作为下一页的 `cursor`，保留原有时间窗、目标和筛选。调用查询如省略两项目标参数，会像总览一样跨实例查询。仅传一项将返回 400。迟到数据可能影响排名，排查时可在目标时段结束后再复核。
+
+#### 本地验证
+
+在主工程中用上方 OTLP 测试环境运行。脚本启动临时双租户 HTTPS 收集端，执行带延迟的 SQLite 查询，再重放带不同参数的模拟 JDBC 片段。检查指纹、P95、游标、隔离和测试标记是否出现在响应中。
+
+```bash
+python3 scripts/check-slow-sql.py \
+  --binary collector-rust/target/release/mini-apm-collector \
+  --output /tmp/mini-apm-sql-check
+```
+
+真实 JDBC 验证需要先构建探针、demo-order 和 Rust Collector。本机需有 Docker 镜像 `postgres:16`、`mysql:8.4`、JDK 17+、两个驱动 JAR 及 otelcol-contrib。指定新的输出目录，保管好其中的测试证书和令牌。脚本仅使用本地镜像，启动临时回环端口、双租户 HTTPS 收集端和三个采集实例，结束时停止本轮进程及容器。示例环境变量均为本机文件路径。
+
+```bash
+python3 scripts/check-database-links.py \
+  --binary collector-rust/target/release/mini-apm-collector \
+  --contrib "$OTELCOL_CONTRIB" --pg-jar "$PG_JAR" --mysql-jar "$MYSQL_JAR" \
+  --output /tmp/mini-apm-db-links
+```
+
+为上面的 `check-database-links.py` 命令追加 `--alerts` 并换用新目录，可验证[数据库连接数和运行线程峰值告警](../mini-apm/deploy/infra/README.md#database-alerts)。脚本在两个一次性数据库上各并发运行 4 个约 6 秒的等待查询，临时设置 2 秒采样和 1 分钟规则窗口，核对触发值、跨库与租户隔离、确认后去重、自动恢复及 SQL 反查。结果写入 `alerts.json`。测试阈值仅为复现故障。
+
+### HikariCP 连接池监控
+
+如果 HTTP 很慢但 SQL 很快，先看应用是否在等连接。将以下配置写入新版 Java 探针目录的 `agent.conf`，重启应用并发起使用数据库的请求。默认关闭，先在一个实例对比开启前后的请求吞吐和 P95。无需 JMX 或新依赖。已实测 HikariCP 5.1.0。
+
+```properties
+pointcut.hikari=true
+hikari.slow.ms=100
+```
+
+1. 在 **运行指标** 选择 Java 服务与实例，再选择连接池。页面显示最后一次采样的活跃数与上限、窗口内等待线程峰值、最长获取耗时、超时及失败次数。等待线程为定时采样，采样间隔内的短时排队可能看不到。
+2. 在 Rust 控制台展开 **慢获取与失败请求**，可只看超时。点 Span ID 打开具体链路，对照获取连接和执行 SQL 的耗时。默认阈值 100 毫秒，最小 1 毫秒。失败不受慢阈值限制。每个父节点最多记录 32 次慢获取或失败。正常的快速获取仅计数。没有活动链路或链路未保留时也会有指标，列表条数可能少于统计值。
+3. 在 Rust **告警中心** 新建「HikariCP 获取连接超时次数（按实例）」规则。例如窗口 1 分钟、条件 `> 0`。按服务和实例汇总所有池，未自动创建规则。事件详情打开原时间窗并优先选择超时最多的池。同一实例完全缺测时不自动恢复。仍有其他池上报时，规则只反映已收到的池。Java 收集端支持显示指标，不提供这项告警和请求列表。
+
+| Java 指标名（标签 `pool`） | 统计口径 |
+| --- | --- |
+| `hikari.connections.active/idle/total/max/pending` | 依次为活跃、空闲、总连接、配置上限和等待线程。各值分开取样，瞬时值可能不满足相加关系。 |
+| `hikari.acquire.calls/errors/timeouts` | 上次采样后已完成的获取次数、失败次数和超时次数。失败包含超时，超时按 `SQLTransientConnectionException` 或 `SQLTimeoutException` 判定。 |
+| `hikari.acquire.max_us` | 同一区间的最长获取耗时，单位为微秒，没有获取完成时不发送。 |
+
+每个 JVM 最多同时跟踪 16 个池，首次获取时注册。关闭或回收后在采样时释放名额，其他池下次获取时可补入。使用不含敏感信息的逻辑名，首字符为 ASCII 字母或数字，后续可含点、短横线和下划线，最多 64 位。不可读、无效或重复的名称使用临时名 `pool-N`。不采集连接串或凭据。连接获取节点不含异常消息，父请求和应用日志仍适用各自的采集策略。版本不匹配或反射受限时可能没有该池指标。采样前关闭池或指标批次丢失时区间计数可能不完整。
+
+请求列表使用查询权限访问 `GET /api/pools/waits?service=pool-demo&instance=app-1&pool=orders&timeouts=true`。可传毫秒 `fromMs`、`toMs`，默认最近 1 小时，按获取结束时间筛选，按耗时降序。保持原条件并传回 `nextCursor` 作为 `cursor` 翻页。告警与面板按指标采样时间统计，窗口边缘的获取与采样可能属于不同窗口。
+
+在 `mini-apm/` 完成 Java 演示服务、探针和 Rust release 构建后，使用能运行 `scripts/check-otlp.py` 的 Python 环境。每次使用新的输出目录。脚本在本机启动独立的双租户 HTTPS 收集端和 H2 示例，不需要外部数据库。
+
+```bash
+binary=collector-rust/target/release/mini-apm-collector
+python3 scripts/check-hikari.py --binary "$binary" --output logs/pool-test --recovery
+python3 scripts/check-hikari.py --binary "$binary" --output logs/pool-default --disabled
+```
+
+省略 `--recovery` 可跳过一分钟的告警恢复等待。`--disabled` 验证默认关闭时 JVM 指标和 JDBC 链路仍可用。
 
 ### 从 Java 上报 JVM 与 HTTP 指标
 
@@ -235,6 +385,204 @@ python3 scripts/benchmark-otlp-mixed.py \
   --output logs/otlp-mixed-test --seconds 120 --concurrency 16 --http-workers 16 --batch 16
 ```
 
+## Java 探针内存与断连验收
+
+探针运行在业务 JVM 内。数据只进内存，不在应用侧装 DuckDB，也不写本地重放文件。更新探针目录的 `agent.conf` 后重启应用生效。已有配置文件在重新组装时保留，省略 `queue.bytes` 即使用自动预算。
+
+| 设置 | 默认值 | 作用 |
+|---|---:|---|
+| `trace.max.spans` | 256 | 单个 Java 请求在本进程内最多记录的节点数，含根，限制到 1–1024 |
+| `queue.capacity` | 8192 | 未完成的报文总数，限制到 1–65536 |
+| `queue.bytes` | 0 | 自动上限为 JVM 最大堆的 1/32，限制到 256 KiB–8 MiB。正整数可调低该值，最低 64 KiB，单位为字节 |
+| `trace.batch.wait.ms` | 0 | 确认收集端支持合批后，普通链路额外等候合批的最长毫秒数，范围 0–100，0 关闭等待 |
+| `batch.size` | 200 | 每次最多取出的条数，取值 1–1000。设为 1 关闭链路合批 |
+
+单个请求执行大量 SQL 时可以先试 `trace.max.spans=32`。达到上限后，新的 JDBC 调用不会再被探针读取 SQL 模板或分配节点。超过节点上限的 HTTP 出口也不再注入新 `traceparent`，跨服务链路可能不完整。设置为 1 时只记录根节点。不同并发请求各有独立的额度。
+
+即使节点数未超限，长 SQL、URL 或错误栈也可能让 JSON 过大。探针会保留根节点和依次放得下的完整节点，在根标签 `mini_apm.spans.dropped` 记录因节点或字节上限省略的总数。`mini_apm.spans.limit` 是配置的节点上限。如果实际节点数少于该值，说明还触发了字节限制。已注入的出口若遭裁剪，下游可能找不到父节点。根本身超过单条上限或队列已满时仍可能丢失整条链路。
+
+例如 `-Xmx128m` 时预算为 4 MiB，普通上报最多占用 3.5 MiB 和 7168 条。根 Span 出错或达到慢请求阈值的链路可继续使用剩余空间。单条报文还受 1 MiB 和实际字节预算限制。该上限覆盖待发及重试中的 JSON 正文字节，应用仍需为进行中的链路、临时对象、压缩、网络和 JVM 预留资源。大量并发错误也可能耗尽额度。
+
+Java 探针首次逐条上报。Rust 内嵌模式成功接收链路后，用响应头 `X-Mini-Trace-Batch: 1` 声明支持合批。探针随后用同名请求头向 `/v1/traces` 投递 gzip 压缩的 JSON 数组。每批只合并相邻链路，最多 64 条、解压后最多 256 KiB。默认不额外等待凑批。若写事务太碎，可试用 `trace.batch.wait.ms=20` 并比较 CPU 与延迟。只在导出线程等待，首条进入队列即开始计时。达到批量阈值、队列占用到一半、有错误或慢链路、其他遥测或停机时会提前结束等待。若前一批尚在发送或重试，实际投递仍可能更晚。大链路仍可逐条发送。Java 收集端、Quack 和未透传该响应头的代理后方继续逐条上报。滚动升级时应保留请求与响应两侧的该头。
+
+收集端在校验和 SQL 归一化后整批入队，任一项非法时整批拒绝。批量请求收到 400、404、413、415 或 422 后，本轮剩余报文逐条重发。遇到 503 或网络错误则复用相同压缩体重试。连续失败后丢弃该组并逐条探测恢复。冲突导致的事务回滚可能影响同批其他报文。状态接口的接收次数和写入任务数按请求统计，实际链路数以库中去重后的记录为准。
+
+通过 `GET /api/metrics?service=<服务名>&instance=<实例名>` 查看以下 Java 指标。队列饱和时指标本身也可能送不出去，先看应用的 `logs/agent.log` 中的 `export drops` 汇总，恢复后比较相同进程的计数增量。
+
+- `agent.trace.truncated`、`agent.trace.dropped.spans` 是进程启动后命中采样并在入队前发生截断的本地链路数、合计省略的节点数。未采样请求和 HikariCP 自身的每父节点 32 次限制不计入。投递结果另看下方导出指标。
+- `agent.export.batched.traces` 是得到成功响应的合批链路条数，不含逐条发送。
+- `agent.export.pending`、`agent.export.bytes` 统计采样时尚未完成的条数和字节数。已从队列取出且仍在发送的报文也在内。
+- `agent.export.peak.bytes`、`agent.export.limit.bytes` 分别为启动以来的最高预留字节数和当前硬上限。
+- `agent.export.dropped.capacity`、`agent.export.dropped.oversize`、`agent.export.dropped.send` 是进程启动以来因容量不足、单条过大和投递失败丢弃的累计报文数。它们包含多类上报，不能直接推算业务请求量。停机时最多等待导出线程 1.5 秒，关闭日志的 `pending` 单列仍未确认的报文。
+
+在 `mini-apm/` 构建后，用带 `jcmd` 的 JDK 和 Python 3 在 macOS 或 Linux 运行以下测试。脚本仅启动自己的回环接收端和 128 MiB 堆的 demo-stock，写入新目录。默认 16 并发、1 万次请求，接收端至少 30 秒返回 503。定时结束后才主动 GC，比较保留堆时应使用相同 JDK 与负载。主动 GC 仅用于测试进程。
+
+```bash
+work=$(mktemp -d)
+python3 scripts/check-agent-buffer.py --output "$work/current"
+python3 scripts/check-agent-buffer.py --batch --output "$work/batch"
+python3 scripts/check-trace-batch.py --binary collector-rust/target/release/mini-apm-collector --output "$work/tls"
+# 可选，使用另行保留的旧版探针目录，仅测故障期间的占用
+python3 scripts/check-agent-buffer.py --agent /path/to/previous-agent --baseline --output "$work/previous"
+```
+
+新版还会在故障期请求不存在的库存 ID，核对恢复后收到的 500、异常堆栈、队列归零和新的 JDBC 链路，再让接收端 6 秒不响应，验证应用退出。结果在各自的 `result.json`。单独测量探针对请求延迟的影响时，在两份隔离的演示应用中只给其中一份挂载探针。用 `java scripts/LoadGen.java http://127.0.0.1:8081/api/orders/1 10000 16 5000` 分别对各自端口发起请求。最后三个参数是正式次数、并发数和预热次数，预热非零时首行报告预热数据，末行报告正式结果。仅使用可重复写入的本地演示库，下单请求会扣减演示库存。
+
+### Java HTTP 请求体与链路传播
+
+Java 探针默认增强 JDK `HttpURLConnection` 的两个取流方法。调用方通过 `getOutputStream()` 打开请求体时，探针在连接前注入本次出口的 `traceparent`。后续读取响应时复用该出口。不会读取或缓存请求体。未读响应时，出口耗时记到本地请求结束，标记 `mini_apm.incomplete=true`，不填 HTTP 状态。设置 `pointcut.http-client=false` 可同时关闭两处增强。
+
+适用于同线程同步请求。显式提前 `connect()` 可能使注入太晚。没有增强 `OutputStream.write()`，写入途中失败且未读取响应时可能只看到未完成标记。该实现不覆盖 `java.net.http.HttpClient`。达到节点上限后跳过的连接不会注入新的父 ID。多条已超限的连接交错操作时，省略计数可能包含重复的取流调用。
+
+用已有 OTLP 验收环境及构建好的 Java 和 Rust 运行回环测试。脚本在临时 Spring Boot 中使用真实 POST、PUT、GET 和回显接口，经 HTTPS 上报并按 Trace ID 查询。
+
+```bash
+python3 scripts/check-http-write.py --binary collector-rust/target/release/mini-apm-collector \
+  --output "$(mktemp -d)/write"
+```
+
+### 验证单请求节点上限
+
+构建两端后，使用已满足 `scripts/check-otlp.py` 依赖的 Python 环境，准备好 OpenSSL 和 JDK。测试用独立的 HTTPS 收集端和 96 MiB 堆的 Spring Boot 进程。同一 Tomcat 线程依次测试恰好到上限、多一次调用、执行一万次 H2 查询后抛出 500、多字节 SQL 和后续小请求。通过查询 API 核对计数与父子关系。
+
+```bash
+work=$(mktemp -d)
+binary=collector-rust/target/release/mini-apm-collector
+python3 scripts/check-span-limit.py --binary "$binary" --output "$work/default"
+python3 scripts/check-span-limit.py --binary "$binary" --output "$work/small" --limit 32
+javac --release 17 -cp agent-core/target/agent-core.jar -d "$work" scripts/fixtures/TraceAllocationCheck.java
+java -Xmx64m -cp "${work}:agent-core/target/agent-core.jar" mini.apm.agent.TraceAllocationCheck
+```
+
+最后两行可独立运行，要求 JDK 支持线程分配计数。它直接调用探针入口，采样率为零，测量调用线程分配的字节，不含字节码增强、真实 SQL 和网络开销。对照未设限的旧探针时使用旧的 `agent-core.jar` 并在类名后加 `--baseline`。
+
+### 验证链路采样和业务开销
+
+完成 Java 和 Rust 构建，确保 8082 空闲，其他端口自动选择。双租户批次校验需要 OpenSSL。下列测试各使用两个独立 demo-order 进程和同一演示库存应用，均只绑定回环地址。仅一个订单进程挂探针。先以 10% 采样率发出 200 次普通请求、5 次 500 和 3 次慢请求，再对两个进程各预热 15,000 次，按无探针、有探针、有探针、无探针的顺序交替三轮。每段预热 5,000 次，正式 10,000 次，16 并发。Rust 的 `MINI_WRITE_FLUSH_MS=0` 仅用于这个单探针对照。
+
+```bash
+work=$(mktemp -d)
+python3 scripts/check-agent-overhead.py --output "$work/batch"
+python3 scripts/check-agent-overhead.py --single --output "$work/single"
+python3 scripts/check-agent-overhead.py --diagnostics --output "$work/diagnostics"
+python3 scripts/check-agent-overhead.py --diagnostics --batch-wait-ms 20 --output "$work/linger"
+```
+
+诊断模式在每段外使用 `ps` 和 JVM GC 日志。订单、库存和收集端的 `cpuMs` 及应用 `gc` 包含 5,000 次预热，`collectorCpuThroughDrainMs` 还包含等指标、状态查询和排空期间的开销。`tracesAtLoadEnd` 是压测子进程退出后第一次查询时的链路增量，`tracesAfterDrain` 是观察到排空后的增量，`batchesAfterDrain` 含指标等其他遥测。诊断会引入额外查询，正式延迟复测应去掉 `--diagnostics`。
+
+启用诊断时，每段在计时结束后保存一份 `plain-N.bin` 或 `probe-N.bin`，每条记录由两个大端有符号 64 位整数构成，分别为单调时钟起点与耗时，单位纳秒，不含 URL 和请求正文。每段 10,000 次正式请求，预热不写入该文件。`result.json` 每段的 `gcOverlap` 可用于区分尾延迟同时发生在哪个进程。
+
+- `order`、`stock`、`load` 分别表示订单、库存和压测进程。`pauses` 为与正式窗口重叠的暂停数，`affected` 是时段与暂停相交的请求数，`tailAffected` 只统计最慢的 100 个请求。
+- `anyAffected` 和 `tailAnyAffected` 跨进程去重。一条请求同时遇到多次暂停也只计一次。
+- 同机 HotSpot 的 `timenanos` 与 `System.nanoTime()` 需共用时钟。按 GC 日志时间减去暂停耗时估算开始时间，可能存在日志写出偏差。时间重叠不证明 GC 引起了慢请求。统计不扣除暂停耗时，也不剔除任何慢样本。
+
+比较各自 `result.json` 的六段 P99 中位数，`p99WithinTarget` 标记增幅是否小于 10%。脚本成功执行只表示已采集数据，请单独检查该标记。每个采集段结束后，`observedDrainSeconds` 记录等到新指标报告队列为空的耗时，包含 1 秒采集间隔和轮询延迟。保留堆用最后的 `*-heap.txt` 核对。业务请求耗时、遥测投递耗时、进程 RSS 和 Java 堆占用须分开解读。
+
+单独观察探针同步代码路径时，可以用以下命令比较不同版本的 `agent-core.jar`。要求 JDK 支持当前线程 CPU 时间和分配计数。
+
+```bash
+work=$(mktemp -d)
+jar=agent-core/target/agent-core.jar
+javac --release 17 -cp "$jar" -d "$work" scripts/fixtures/{TraceHttpCost,ReflectReloadCheck}.java
+java -Xmx64m -cp "$work:$jar" mini.apm.agent.TraceHttpCost
+java -cp "$work:$jar" ReflectReloadCheck
+```
+
+`TraceHttpCost` 关闭普通采样，用模拟的 Tomcat 和 Servlet 入口、一次 SQL、一次 HTTP 出口与同连接重入核对父 ID。预热 20 万次，再取 7 组各 10 万次的中位数，包含断言开销，排除业务网络、数据库、序列化上报和 ASM 织入。它衡量单线程开销，实际业务 P99 仍以完整订单链路为准。`ReflectReloadCheck` 使用 64 个独立类加载器，检查同名请求类、属性访问异常、500、父 ID 及类卸载。
+
+## Node.js Fetch 与 Python ASGI
+
+### Node.js
+
+在服务启动前加载探针。使用 Node.js 内置全局 `fetch` 的服务无需改写每个请求。在 `mini-apm/` 下运行，应用路径替换为实际入口。
+
+```bash
+MINI_SERVICE=gateway node -r "$PWD/node-agent/mininode.js" /path/to/server.js
+```
+
+探针只在存在原生 Fetch API 时启用这条路径。一次 HTTP(S) Fetch 对应一个出口，自动重定向合并计时。返回响应头时结束计时，保留原始响应流。支持 URL、字符串和 Request 输入，临时请求头中把已有的 `traceparent` 替换为本次 EXIT。请求取消和网络异常继续传给业务，未收到响应头时不填状态码。直接导入的 `undici.fetch`、其他 SDK 私有客户端、探针加载前保存的函数引用不在这条路径内。
+
+### FastAPI 与其他 ASGI 3 服务
+
+在应用最外层包一次中间件。这样框架异常处理器发送的实际 500 也能被记录。路由仍然注册在原应用上。以下为 `service.py` 示例，FastAPI 和 Uvicorn 由应用提供。
+
+```python
+from fastapi import FastAPI
+from mini_python.asgi import TraceMiddleware
+
+api = FastAPI()
+
+@api.get("/orders/{order_id}")
+async def order(order_id: int):
+    return {"id": order_id}
+
+app = TraceMiddleware(api)
+```
+
+```bash
+MINI_SERVICE=orders PYTHONPATH="$PWD/python-agent${PYTHONPATH:+:$PYTHONPATH}" \
+  python3 -m uvicorn service:app --host 127.0.0.1 --port 8090
+```
+
+只跟踪 HTTP。WebSocket 和 lifespan 直接透传。耗时覆盖 ASGI 应用调用，包含应用返回前等待的后台处理。仅在 `send` 成功后记录响应头状态。若异常发生在发头前，外侧服务器最终生成的状态码对中间件不可见。响应体或声明的尾部未发完时记录 `mini_apm.incomplete` 和错误标志。逃出应用的异常附类型和最后 32 帧函数名、行号，省略异常消息、绝对路径、源码及局部变量。框架内部消化的异常可能只有状态码。业务日志仍需独立配置脱敏。
+
+使用标准库 `http.client` 或 `urllib` 时继续使用已有出口。Python 3.9+ 可用 `await asyncio.to_thread(...)` 在工作线程继承当前上下文。直接创建线程或使用没有复制上下文的执行器时不会自动关联。
+
+### 可选 HTTPX 异步出口
+
+已经使用 HTTPX 的应用可以在创建异步客户端时显式选择探针传输层。建议在应用生命周期内复用客户端并在退出时关闭。
+
+```python
+import httpx
+from mini_python.httpx import AsyncHTTPTransport
+
+async def fetch_order():
+    async with httpx.AsyncClient(transport=AsyncHTTPTransport(), timeout=5) as client:
+        return await client.get("http://127.0.0.1:8081/api/orders/1")
+```
+
+每次传输单独生成 EXIT，等待响应头，不消费响应流。原有 proxy、TLS、连接限制、重试和自定义路由需要按应用配置传入传输层，未经过该传输层的请求不会被它采集。该适配器无需全局替换 HTTPX，探针核心和 ASGI 中间件仍只使用 Python 标准库。
+
+Fetch 出口、ASGI 入口、HTTPX 出口不采集查询串和请求体。路径本身仍可能包含业务标识。旧的 HTTP 探针仍可能记录查询串。新路径共用下节的节点上限、采样和队列预算。
+
+### 本地复验
+
+```bash
+work=$(mktemp -d)
+python3 scripts/check-async-probes.py --output "$work/lifecycle" --lifecycle-only
+python3 scripts/check-async-probes.py --output "$work/async" --requests 1000
+```
+
+第一条仅需 Python 标准库。第二条还需要带内置 Fetch 的 Node.js，以及应用已有的 FastAPI、Uvicorn、HTTPX 和 Python 3.9+。脚本启动独立回环端口与测试接收器，16 并发，逐条核对两个并行出口收到的父 ID、流式响应、异常与取消行为。真实 HTTPS 收集端及 Java 服务的验收结果另见[实施进度](progress.md#448-nodejs-fetch-与-python-asgi)。
+
+## 多语言探针队列与断连验收
+
+Node.js 和 Python 只依赖标准库，以下变量按业务进程设置，重启应用生效。通过 `MINI_COLLECTOR` 配置收集端，`MINI_SERVICE` 指定服务名，HTTPS 和鉴权见[上报、查询与管理鉴权](#上报查询与管理鉴权)。Node.js 入口覆盖 `http.createServer` 的 listener，出口覆盖 `http/https.request` 和 `get`。Python 入口覆盖 `http.server.BaseHTTPRequestHandler`，出口覆盖 `http.client.HTTPConnection`。Node 内置 Fetch 和可选的 ASGI、HTTPX 支持见[异步接入示例](#nodejs-fetch-与-python-asgi)。
+
+| 变量 | 默认值 | 作用 |
+|---|---:|---|
+| `MINI_QUEUE_CAPACITY` | 8192 | 待发和在途报文总数，范围 8–65536 |
+| `MINI_QUEUE_BYTES` | 2097152 | 原始 UTF-8 正文字节上限，范围 64 KiB–8 MiB |
+| `MINI_BATCH_SIZE` | 64 | 协商成功后单次最多发送 1–64 条相邻链路，设 1 关闭合批 |
+| `MINI_TRACE_MAX_SPANS` | 256 | 单请求最多保留 1–1024 个节点，含根 |
+| `MINI_SAMPLING_RATE` | 1 | 普通根节点的采样率，范围 0–1 |
+| `MINI_SLOW_MS` | 800 | 根节点达到该毫秒数后跳过随机抽样，范围 1–3600000 |
+| `MINI_FLUSH_MS` / `MINI_FLUSH_S` | 5000 / 5 | Node.js 毫秒 / Python 秒，仅控制指标周期，最短 100 ms，最长 1 小时 |
+
+每个进程独立计费。按未压缩报文预留条数和字节，普通上报不能使用最后 1/8 的容量。根节点为错误或慢请求的链路可以使用预留部分。指标也可能因为队列已满丢失，恢复后查看同一进程 `agent.export.*` 和 `agent.trace.*` 累计值。截断时根标签记录 `mini_apm.spans.dropped` 和 `mini_apm.spans.limit`。单条上限是 1 MiB 和队列预算的较小值，合批为 256 KiB，单位均为解压后的字节。每个进程至多同时发送一个上报请求，重试使用相同的 gzip 正文。网络错误、429 和 5xx 最多尝试三次，重试前分别等待 200 和 400 ms，永久放弃后暂停 600 ms。合批收到 400、404、413、415 或 422 时保留队首并逐条重新协商。
+
+此预算不含业务请求、采集中的节点、JSON 编码、gzip、TLS 和进程本身的开销。Python 守护线程和 Node.js 导出连接不阻止应用退出，退出时尚未确认的遥测可能丢失。默认不写磁盘。外部请求的路径可能包含查询参数，接入前检查数据范围。
+
+在 `mini-apm/` 使用 Node.js、Python 3 和系统 `ps` 验证。脚本使用隔离回环端口，输出目录必须尚不存在。
+
+```bash
+work=$(mktemp -d)
+python3 scripts/check-polyglot-buffer.py --output "$work/outage"
+python3 scripts/check-polyglot-buffer.py --output "$work/zero" --unsampled
+```
+
+默认依次对两个应用各发 1 万次业务请求、16 并发，模拟收集端至少 30 秒返回 503。脚本另测注册无响应、长连接父子关系、请求头保留、节点及字节裁剪、413 回退和恢复后的 500。`--unsampled` 将普通采样率设为 0，检查慢请求和错误仍能上报。RSS 每约 100 ms 采样，恢复耗时包含等新指标的时间。
+
 ## Java 异常采集片段
 
 试点 Java 配置片段可放在探针目录的 `agent.conf`。采样保持全量用于核实请求口径，正式规模需要依据采集成本和采样前指标能力选择。
@@ -248,6 +596,7 @@ flush.interval.ms=2000
 metric.interval.ms=10000
 batch.size=200
 queue.capacity=8192
+queue.bytes=0
 error.capture.messages=false
 log.level=info
 ```
@@ -331,9 +680,31 @@ Caused by: java.lang.IllegalStateException
 ```
 
 
+### 告警与写入并发压测
+
+从 `mini-apm/` 执行，先构建 Java Collector 和 Rust release。脚本使用新的回环端口和全新目录，无需接入现有 Collector。每轮创建 100 万个合成 MySQL 指标点和 100 条规则，16 路写入共 1 万条 gzip 链路，每条 8 个 Span。另有 2 路链路列表查询和随写入进度发起的 40 次人工评估。DuckDB 256 MiB、2 线程、1 条查询连接。进程 RSS 包含引擎预算以外的内存。
+
+```bash
+work=$(mktemp -d)
+bin=collector-rust/target/release/mini-apm-collector
+python3 scripts/benchmark-alert-writes.py --binary "$bin" --output "$work/shared" --shared
+python3 scripts/benchmark-alert-writes.py --binary "$bin" --output "$work/isolated"
+python3 scripts/benchmark-alert-writes.py --binary "$bin" --output "$work/burst" --saturate
+```
+
+各目录的 `result.json` 包含吞吐、延迟分位数、队列、采样 RSS 峰值和最终计数。加 `--evaluations 0` 可停用夹具规则并跳过人工评估。`--saturate` 单独使用，将告警等待席位设为 1，在计时后并发发起 32 次评估和 16 条已确认链路的重试，校验 503 重试提示和数据去重。请交替顺序重复对照，结合查询 P95 和内存余量选择配置。本机曾出现独立队列写入 P95 升高的轮次，详见[验收记录](progress.md#443-告警与遥测写入隔离)。
+
 ### 大数据量查询压测
 
-Rust 内嵌 DuckDB 的 `MINI_QUERY_CONNECTIONS` 按租户设置，默认 2，允许 1 至 8，实际取值受该租户的 HTTP 查询配额限制。多个连接共享该租户的 DuckDB 实例和引擎内存预算。查询配额已满时返回 503。Quack 使用一个读会话和独立写会话。大响应的编码和网络缓冲也占用进程内存，调高读连接数前可使用下面的整天窗口测试对照 RSS。
+Rust 内嵌 DuckDB 的 `MINI_QUERY_CONNECTIONS` 按租户设置，默认 2，允许 1 至 8，实际取值受该租户的 HTTP 查询配额限制。多个连接共享该租户的 DuckDB 实例和引擎内存预算。查询配额已满时，每租户最多再接纳 `min(4 × 查询配额, 64)` 个请求等待准入，最长 100 ms。等待席位满或超时返回 503 和 `Retry-After: 1`。状态接口 `queryAdmission` 返回活动配额 capacity、正在占用配额数 active、等待容量 waitCapacity、当前等待数 waiting、累计进入等待数 waited 和累计拒绝数 rejected。上述 100 ms 仅计入取得活动配额之前的等待。Quack 使用一个读会话和独立写会话。大响应的编码和网络缓冲也占用进程内存，调高读连接数前可使用下面的整天窗口测试对照 RSS。
+
+同一租户多人同步查看同一页时，Rust 会合并排队中的链路列表和指标快照查询。匹配所有解码后的参数，游标和时间窗也必须一致。只覆盖 `/api/traces` 列表与 `/api/metrics` 的普通快照和 `hostOverview`，不包含链路详情及其他专用视图。首个请求开始查询就关闭该组。无等待凑批时间，已返回的结果不会复用。各请求分别占用查询配额并独立审计。可用 `GET /api/system/status?light=true` 观察下列字段。
+
+- `queryCoalescing.traceLists` 和 `queryCoalescing.metrics` 各自提供当前待执行组数 `pendingGroups`、累计加入已有组的请求数 `joined`、实际启动的查询流程次数 `executions`。一次执行可能包含多条 SQL。取消、失败和在途请求会使计数之和与 HTTP 成功数不同。查询阶段计时按实际执行组统计。
+- `wait` 从首个请求申请准入开始，包含等待读连接的耗时。`fetch` 包含数据库操作和结果构造。`encode` 只计最终响应编码。每项含 `count` 和 `totalUs`，同一进程两个时点的增量相除得到阶段平均微秒数。请求中途取消或失败时后续阶段可能未执行。网络发送不在这三项内，客户端 P95 单独测量。
+- `largeResponses` 按租户统计上述接口的大响应。从 `minBytes`（1 MiB）起，每个 HTTP 响应独占 1 个发送席位，`capacity` 固定为 4，`active` 表示当前占用。累计等待次数为 `waited`，等待 5 秒仍无席位时计入 `timedOut` 并返回 503 和 `Retry-After: 1`。计时仅覆盖申请发送席位，客户端收到完整响应的耗时另计。
+- 压测默认模拟多客户端刷新相同筛选条件。加 `--distinct-windows` 后，列表和指标每次使用不同的结束时间，均落在夹具数据之后，返回内容保持不变。脚本检查这两类查询都没有被合并。比较两种测试时分别记录 P95、吞吐、采样内存与写入失败，避免把多人刷新同一页的收益外推给独立查询。
+- 使用 `--sliding-windows` 可在夹具内逐步回移时间窗，同时切换详情 Trace ID。脚本检查每类响应的摘要互不重复、列表和指标没有合并。对照测试双方须使用相同的滑窗模式和请求数。`--reference` 在预热摘要之外，还按请求顺序核对所有计时响应的 SHA-256。该模式与 `--distinct-windows` 互斥。
 
 从 `mini-apm/` 运行，指定新的夹具文件与测试输出目录。生成器写入 15 万条跨服务链路、120 万个 Span 及 24 小时的 207,360 个指标点。脚本复制已关闭的夹具数据库，在本机独立端口并发查询并持续写事件，分别报告各接口 P95、混合与全天窗口吞吐、各类响应字节数、采样 RSS 峰值和写队列。对同一份夹具运行另一个版本时，添加 `--reference <基线目录>/result.json` 会在计时前逐项核对响应 SHA-256，并报告有差异的查询。
 
@@ -345,3 +716,33 @@ python3 scripts/benchmark-query-load.py --binary collector-rust/target/release/m
 python3 scripts/benchmark-query-load.py --binary collector-rust/target/release/mini-apm-collector \
   --fixture "$work/fixture.duckdb" --output "$work/wide" --clients 32 --repeats 25 --wide-clients 32 --wide-requests 64
 ```
+
+#### 数据库 SQL 反查压测
+
+构建 Java 收集端和 Rust release 后，在有 JDK 17+ 和 `ps` 的本机从主工程运行。选择全新的目录，预留至少 400 MiB 磁盘空间。脚本生成独立的百万条合成 JDBC Span 库，包含 4 个实例及 1 万个指纹，固定时间窗，依次在回环端口启动 3 个临时单租户 Collector，每次关闭后再启动下一次。
+
+```bash
+python3 scripts/benchmark-database-sql.py \
+  --binary collector-rust/target/release/mini-apm-collector \
+  --output /tmp/mini-apm-db-query-check --clients 16 --requests 48 --connections 2
+```
+
+默认每轮 12 次排名、36 次明细。对照 8 槽位、8 槽位忙时重试一次和 16 槽位，DuckDB 预算 128 MiB、2 线程。查看 `result.json` 中的成功数、最终 503、重试次数、准入拒绝数、成功请求 P95（含重试等待）和进程 RSS 采样峰值。失败多时只看成功请求的 P95 会低估负载。调高 `MINI_HTTP_WORKERS` 还会增加解码并发，生产环境先按租户数、读写流量与内存余量复验。
+
+### 主机设备并发读写
+
+在主工程、已有 OpenTelemetry Python SDK 测试环境运行。每次使用一个新的子目录，脚本仅连接回环地址，自动启动和停止临时双租户 HTTPS 收集端。输出含测试密钥及本地数据库。单轮预留数百 MiB 磁盘空间。不要同时跑 `check-host-io.py`，大响应会让回环流量持续超过该脚本的恢复阈值。
+
+```bash
+work=$(mktemp -d)
+binary=collector-rust/target/release/mini-apm-collector
+python3 scripts/benchmark-host-io.py --binary "$binary" --output "$work/network" \
+  --kind network --clients 16 --requests 2400
+python3 scripts/benchmark-host-io.py --binary "$binary" --output "$work/disk" \
+  --kind disk --clients 4 --requests 480
+```
+
+- `--memory-mb 192 --threads 2 --connections 2` 是每租户的默认压测参数。脚本给两个租户合计设置 384 MB、4 个引擎线程和 32 个 HTTP 工作配额。每租户 2 个读连接。默认租户承担负载，另一个租户验证同一实例目录不可见。
+- 先通过 OTLP/HTTP 写入 28 台设备、每台 3,001 个采样时刻、两个方向和三项累计量，共 504,168 点。验证目录排序、每个设备的 3,000 点截断、时间戳、吞吐、IOPS 与平均耗时或错误和丢包速率。计时区间不含造数和预检。
+- 每三次查询包含一次目录和两次详情。每个响应都对照预检的 SHA-256。另一个客户端循环上报关联的 Span、应用错误和运行时指标。查询结束后核对入库计数、队列排空、失败、拒绝和回滚。断言失败时进程返回非零。
+- `result.json` 的查询和写入 P95 均包含 HTTP 往返与响应读取。RSS 每 100 ms 抽样，覆盖混合读写期间整个 Rust 进程。队列峰值是进程启动以来的计数，包括预先写入指标的阶段。详见[本机结果](progress.md#434-主机设备低内存查询与混合读写)。

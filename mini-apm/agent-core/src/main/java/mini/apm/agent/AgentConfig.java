@@ -5,21 +5,28 @@ import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Properties;
 
 /** 配置：-javaagent 参数里的服务名优先，其余来自 agent 目录下的 agent.conf。 */
 public final class AgentConfig {
 
+    private final Map<String, String> jdbcTargets;
     private final String service;
     private final String environment;
     private final String collectorUrl;
     private final String collectorAuthorization;
     private final double samplingRate;
     private final int slowThresholdMs;
+    private final long hikariSlowUs;
     private final int metricIntervalMs;
     private final int flushIntervalMs;
     private final int batchSize;
+    private final int traceBatchWaitMs;
     private final int queueCapacity;
+    private final int queueBytes;
+    private final int maxSpans;
     private final String logLevel;
     private final String dumpDir;
     private final java.util.Properties props;
@@ -34,13 +41,46 @@ public final class AgentConfig {
         this.collectorAuthorization = collectorAuthorization;
         this.samplingRate = samplingRate;
         this.slowThresholdMs = slowThresholdMs;
+        this.hikariSlowUs = Math.max(1, i(props, "hikari.slow.ms", 100)) * 1000L;
         this.metricIntervalMs = metricIntervalMs;
-        this.flushIntervalMs = flushIntervalMs;
-        this.batchSize = batchSize;
-        this.queueCapacity = queueCapacity;
+        this.flushIntervalMs = Math.max(2, flushIntervalMs);
+        this.batchSize = Math.max(1, Math.min(1000, batchSize));
+        this.traceBatchWaitMs = Math.max(0, Math.min(100, i(props, "trace.batch.wait.ms", 0)));
+        this.queueCapacity = Math.max(1, Math.min(65536, queueCapacity));
+        int automatic = (int) Math.max(256 * 1024, Math.min(8 * 1024 * 1024, Runtime.getRuntime().maxMemory() / 32));
+        this.maxSpans = Math.max(1, Math.min(1024, i(props, "trace.max.spans", 256)));
+        int bytes = i(props, "queue.bytes", 0);
+        this.queueBytes = bytes > 0 ? Math.max(64 * 1024, Math.min(bytes, automatic)) : automatic;
         this.logLevel = logLevel;
         this.dumpDir = dumpDir;
         this.props = props;
+        this.jdbcTargets = jdbcTargets(props);
+    }
+
+    // Exact single-host JDBC routes only. Ambiguous routes stay unlinked.
+    private static Map<String, String> jdbcTargets(Properties props) {
+        Map<String, String> targets = new HashMap<>();
+        String prefix = "jdbc.target.";
+        for (String key : props.stringPropertyNames()) {
+            if (!key.startsWith(prefix)) continue;
+            String alias = key.substring(prefix.length());
+            String route = props.getProperty(key).trim();
+            if (alias.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+                    && route.matches("jdbc:(mysql|postgresql)://[A-Za-z0-9_.-]+(:[0-9]{1,5})?/[A-Za-z0-9_.-]+")) {
+                targets.merge(route, alias, (first, other) -> "");
+            }
+        }
+        return Map.copyOf(targets);
+    }
+
+    public boolean hasJdbcTargets() {
+        return !jdbcTargets.isEmpty();
+    }
+
+    public String jdbcTarget(String url) {
+        int options = url.indexOf('?');
+        String alias = jdbcTargets.get(options < 0 ? url : url.substring(0, options));
+        return alias == null || alias.isEmpty() ? null : alias;
     }
 
     public static AgentConfig load(Path agentDir, String serviceArg) {
@@ -125,6 +165,10 @@ public final class AgentConfig {
         return samplingRate;
     }
 
+    public long hikariSlowUs() {
+        return hikariSlowUs;
+    }
+
     public int slowThresholdMs() {
         return slowThresholdMs;
     }
@@ -141,8 +185,20 @@ public final class AgentConfig {
         return batchSize;
     }
 
+    public int traceBatchWaitMs() {
+        return traceBatchWaitMs;
+    }
+
     public int queueCapacity() {
         return queueCapacity;
+    }
+
+    public int maxSpans() {
+        return maxSpans;
+    }
+
+    public int queueBytes() {
+        return queueBytes;
     }
 
     public boolean captureExceptionMessages() {
@@ -164,6 +220,6 @@ public final class AgentConfig {
 
     /** 埋点开关，如 pointcut.http-server=false。 */
     public boolean pointcutEnabled(String configKey) {
-        return Boolean.parseBoolean(props.getProperty(configKey, "true"));
+        return Boolean.parseBoolean(props.getProperty(configKey, "pointcut.hikari".equals(configKey) ? "false" : "true"));
     }
 }

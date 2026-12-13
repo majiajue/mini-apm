@@ -1,11 +1,13 @@
 package mini.apm.agent.util;
 
 import java.net.InetAddress;
+import java.util.HexFormat;
 import java.util.concurrent.ThreadLocalRandom;
 
 /** 标识与随机 ID。 */
 public final class Ids {
 
+    private static final HexFormat HEX = HexFormat.of();
     private static final String HOSTNAME = resolveHostname();
 
     public static final String INSTANCE = HOSTNAME + "-" + ProcessHandle.current().pid();
@@ -19,13 +21,12 @@ public final class Ids {
 
     /** 32 位十六进制 traceId。 */
     public static String traceId() {
-        return String.format("%016x%016x",
-                ThreadLocalRandom.current().nextLong(), ThreadLocalRandom.current().nextLong());
+        return spanId() + spanId();
     }
 
     /** 16 位十六进制 spanId。 */
     public static String spanId() {
-        return String.format("%016x", ThreadLocalRandom.current().nextLong());
+        return HEX.toHexDigits(ThreadLocalRandom.current().nextLong());
     }
 
     private static String resolveHostname() {

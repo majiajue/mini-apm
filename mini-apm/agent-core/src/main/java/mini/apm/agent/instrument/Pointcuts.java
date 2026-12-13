@@ -28,6 +28,8 @@ public final class Pointcuts {
             new Pointcut("http-server-tomcat", TOMCAT_SERVER_CLASS, "invoke", TOMCAT_SERVER_DESC, "pointcut.http-server"),
             // Servlet 保留原始异常，并为没有 Tomcat 入口的 Servlet 容器提供回退。
             Pointcut.of("http-server", HTTP_SERVER_CLASS, "service", HTTP_SERVER_DESC),
+            // The no-arg borrow delegates to this overload. Instrument exactly once.
+            Pointcut.of("hikari", "com/zaxxer/hikari/pool/HikariPool", "getConnection", "(J)Ljava/sql/Connection;"),
             // JDBC：H2 Statement/PreparedStatement 的执行方法
             Pointcut.of("jdbc", H2_PS, "executeQuery", "()Ljava/sql/ResultSet;"),
             Pointcut.of("jdbc", H2_PS, "executeUpdate", "()I"),
@@ -51,7 +53,9 @@ public final class Pointcuts {
             Pointcut.of("jdbc", PG_STMT, "executeQuery", "(Ljava/lang/String;)Ljava/sql/ResultSet;"),
             Pointcut.of("jdbc", PG_STMT, "executeUpdate", "(Ljava/lang/String;)I"),
             Pointcut.of("jdbc", PG_STMT, "execute", "(Ljava/lang/String;)Z"),
-            // HTTP 出口：与博睿增强的是同一个类；getInputStream 触发连接
+            // Request bodies can commit the headers before the first response read.
+            new Pointcut("http-client-write", HTTP_CLIENT_CLASS, "getOutputStream",
+                    "()Ljava/io/OutputStream;", "pointcut.http-client"),
             Pointcut.of("http-client", HTTP_CLIENT_CLASS, "getInputStream", "()Ljava/io/InputStream;"));
 
     private Pointcuts() {

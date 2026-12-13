@@ -1,6 +1,6 @@
 # mini-apm 进度文档
 
-> 最近更新于 2026-12-11
+> 最近更新于 2026-12-13
 >
 > 设计版本 [design.md](design.md) v0.6
 >
@@ -14,7 +14,7 @@
 - Quack 可选后端已实现并完成本机双进程 PoC。见 [4.9](#49-quack-可选后端-poc2026-12-10)。
 - Rust Collector 已完成独立端口 PoC，支持内嵌 DuckDB 和 Quack，沿用探针协议和控制台。见 [4.10](#410-rust-collector-poc2026-12-10)。
 - 12 月 10 日本机源码核对发现已有 JSONL 导入器、链路/指标查询、七个控制台页面和告警规则。告警事件生命周期本机验收见 4.7。M9-3/M9-4 仍需补齐逐项验收，M9-5 容量基线待测。
-- M5、M6 保持待做；M6 安装 WSL 编译工具和 JRE 前仍需单独确认。
+- M5 已验证 Java 探针限额、故障恢复、批量上报和采样，业务 P99 仍需优化。M6 安装 WSL 编译工具和 JRE 前仍需单独确认。
 
 ## 2. 里程碑状态
 
@@ -25,7 +25,7 @@
 | M2 数据通路 | 已完成 | Java、Node.js、Python 进程注册和指标可查询，批量 gzip 上报已跑通 |
 | M3 HTTP 入口 | 已完成 | 正常、慢请求、异常请求均有链路；错误状态和慢耗时已验证 |
 | M4 JDBC、HTTP 出口、跨进程 | 已完成 | 两条跨语言链均为正确的 8 个 span；JDBC、HTTP 出口和跨服务父子关系已验证 |
-| M5 采样、容错、开销 | 待实施 | 已有基础采样/队列代码，但未完成采样比例、队列上限和 P99 开销验收 |
+| M5 采样、容错、开销 | 进行中 | [4.46](#446-内嵌链路写入与轻量状态查询) 已测单请求上限、10% 采样、小堆断连、错误预留和批量重试。P99 增幅未稳定低于 10% |
 | M6 Linux 自动注入 | 待实施 | 需要在 WSL 安装编译工具和 JRE，安装前需用户确认 |
 | M7 Node.js 探针 | 已完成 | Node → Java → Java 同一 traceId，ENTRY/EXIT/JDBC 关系正确 |
 | M8 Python 探针 | 已完成 | Python → Java → Java 同一 traceId，ENTRY/EXIT/JDBC 关系正确 |
@@ -275,6 +275,440 @@
 - 使用 4.20 的同一份夹具，对上一轮最终二进制和本轮选定实现各执行三次 `benchmark-query-load.py --clients 32 --repeats 200 --wide-clients 32 --wide-requests 64`。每轮持续写入事件并发出 600 个混合查询及 64 个全天查询，每个全天响应有 207,360 个原始点，13,538,949 字节。三轮各自 P95 的中位数，全天窗口从 2333.24 降至 1671.20 ms，列表从 216.30 降至 210.03 ms，详情从 203.79 降至 197.14 ms，1 小时指标从 207.35 降至 202.49 ms。混合吞吐中位数从 165.21 升至 171.58 请求/秒。每轮 RSS 峰值的中位数从 629.17 升至 673.06 MiB，新版三轮观察到的最大值为 682.72 MiB。新版 280 次并行写入均核对落库，各轮队列峰值 1、结束 0、写失败 0。
 - 新旧 11 类响应摘要完全相同。压测脚本增加 `--reference`、全天查询吞吐及响应字节数。候选的 SQL 数组编码及缩短内部字段名的实现均测到超过 1 GiB 的 RSS 峰值，最终选用保留原 SQL 的固定字段编码。对照回执位于主工程 `logs/query-encode.mTTgLa/verified-comparison.json`。
 - 执行离线 release 构建、6 个 Rust 单测、fmt、Clippy 全目标检查。隔离 HTTPS 双租户验证标准指标写入、重试去重与查询隔离；实际 HTTP 500 的请求日志、异常和脱敏应用 ERROR 与 Trace/Span 对齐。复制历史 JVM 测试库回读 7 个快照、243 个指标点，与保存的响应一致。回执位于 `logs/query-encode.mTTgLa/selected/`。查询容量测量为内嵌 DuckDB 本机 HTTP 短测，7072 继续运行原版本。
+
+### 4.22 英文控制台与登录页
+
+- 为 Java/Rust 共享的单页控制台及 Rust 登录页增加英语。覆盖七个一级导航、筛选、表格、链路日志和异常、告警操作、加载与失败提示、图表标签和辅助功能名称。语言选择支持浏览器保存和链接指定，切换时保留 URL 中的路由与过滤参数。
+- Rust collector 离线 release 构建通过。Java 构建第一次因默认 Maven 缓存 `/opt/repository` 不可用失败，使用 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh` 通过，Java 探针 SelfTest 通过。
+- 在独立双租户 HTTPS 实例使用 Chrome 1440×900 和 390×844 验证英语登录和无效令牌提示、七个导航、真实 OTLP 500 详情和关联日志、中英文切换、刷新后的语言选择、筛选与模拟 503 后的重试。两种视口均无整页横向溢出。另在 15 万条链路的独立数据库副本验证英文列表每页 50 条的下一页和返回上一页。截图在主工程 `logs/ui-language.rbSLZS/v4/`。7072 仍运行原构建。
+
+### 4.23 主机、Kubernetes 与中间件监控
+
+- 新增 `mini-apm/deploy/infra/` 的六个 OTel Contrib 采集配置、共用的 HTTPS 出口、Kubernetes DaemonSet、ServiceAccount 和 RBAC。共享控制台增加「基础设施 / Infrastructure」导航、目标搜索、类型过滤、分页与指标曲线。保留应用运行时指标入口。
+- 使用官方校验和核对的 darwin/arm64 `otelcol-contrib 0.138.0` 运行六个 receiver，隔离的双租户 Rust 实例接收；为缩短验收等待将采集间隔从 30 秒调至 2 秒。实采本机 CPU、内存、文件系统；独立 Docker 容器实采 Redis 7、PostgreSQL 16、MySQL 8.4、NGINX。每类回读至少两个快照，另一租户查询为空。MySQL 首轮出现 performance_schema 表读权限错误，给隔离测试账号补齐 SELECT 后复测，六个采集进程均未记录采集错误。MySQL 本次确认了线程数和缓冲池用量，配置容量指标未在本次回执中确认。
+- Kubernetes 用该版本上游 stats-summary.json 经本地 HTTP 回放，标准 kubeletstats receiver 写入节点与不同 UID 的 Pod，和中间件走同一条 HTTPS 上报路径。开发机没有 Kubernetes 当前上下文。DaemonSet 未部署；节点证书、ServiceAccount 鉴权和真实集群规模待验收。本地直接验证原版 Kubernetes 配置因缺少集群挂载的 CA 文件而终止。
+- 执行 Rust 离线 release 构建及单测、Java 离线构建与 SelfTest；在 Chrome 1440px 英文和 390px 中文分别操作目标筛选、空结果及六类曲线。指标和截图回执位于主工程 `logs/infra.bICdiq/final/`。本轮未替换 7072。
+
+### 4.24 从应用 Span 回看原 Pod 的指标
+
+- Rust Collector 的 OTLP traces 接收器保留 Kubernetes 资源身份。链路详情新增中英文 Pod 指标入口，使用租户、Span 身份、Pod UID 及请求时间查询。含有效样本的历史实例可以在下线后被选中。接入说明、设计和 SkyWalking 对比表已同步。
+- 在独立的单节点 k3s v1.33.6 集群中，对 `apm-check/orders` 发起真实的 HTTP 慢请求，随后用 `kubectl delete pod orders` 和 `kubectl create -f pod.json` 重建同名 Pod 并重复请求。Pod 内的 OTel Python SDK 生成 Span，验收程序通过租户 HTTPS 接口转发原始 OTLP protobuf。官方 kubeletstats 0.138.0 通过 API Server 代理每 2 秒读取真实 kubelet 统计。生产 DaemonSet 使用 ServiceAccount 直连节点 10250 的路径与多节点容量仍待单独验收。
+- 两代请求分别为 854.505 ms、850.419 ms。重建后查询旧请求，只回读旧 UID 的 4 个快照；新请求只回读新 UID 的 2 个快照。第二租户直接访问两条链路及其 Pod 关联接口均为 404，按已知实例和窗口查询指标为空。将同一条应用 Span 单独写入第二租户后，关联返回 `no_samples`。
+- Chrome 桌面英文 1440px 和移动中文 390px 从旧请求点击跳转，实例选择及 CPU、内存工作集曲线通过。原始 UID、Trace ID、时间窗口及截图在主工程 `logs/pod-history.TZUyKf/first/`。本轮使用独立测试 Collector，7072 保持原运行版本。
+- 执行 `cargo fmt --check`、`cargo test --release --locked --offline`（7 项通过）、Java 离线构建和探针 SelfTest。新单测覆盖缺少 UID、旧样本在窗口外、同名不同 UID、多个候选实例及服务实例不符。首次测试数据的纳秒换算发生 INT32 溢出，改用 BIGINT 后复测通过。Rust release Clippy 检查通过。
+- 在独立 19156 端口用四个真实演示服务回归。Node → Java → Java 和 Python → Java → Java 均为 8 个 Span，各含 3 个 JDBC、2 个 HTTP 出口。跨服务父子关系、起始时间、四服务指标、慢请求、真实 500 和探针类隔离通过。首轮脚本把 JDBC 出口计入 HTTP 出口，按 component 修正断言后以新数据库复测通过。
+
+### 4.25 基础设施列表按需查询
+
+- Rust Collector 使用现有租户读连接，在 `processes` 上按服务与实例做游标分页，默认 50 行、最多 100 行。每行只读取服务、实例和最近上报时间。沿用现有表结构与 DuckDB 驱动。控制台支持关键词防抖、类型筛选、翻页和错误重试，从列表打开单个实例的曲线也无需下载完整注册清单。Java 收集端兼容原响应。
+- 在独立双租户 HTTPS 收集端生成 5,000 个 Kubernetes 实例和 5,000 个 Redis 实例，另有一个普通应用。分别验证 100 页共 10,000 个唯一目标、页大小上限、末页、非法游标、大小写及字面量搜索，以及未登录、上报角色和租户间的读取边界。通过标准 OTLP 上报所选 Redis 实例的指标并在浏览器中回读。
+- 同一持久 HTTPS 连接交替请求原注册清单和新列表首屏，各预热一次，随后各采 30 次。旧接口响应体 1,475,134 字节，新接口首屏 4,128 字节。客户端 HTTP P95 分别为 27.80 ms 和 7.80 ms。这是本机内嵌 DuckDB、单客户端的读取结果。
+- Chrome 桌面英文 1440px 与移动中文 390px 实际操作了下一页、上一页、类型筛选、无结果、503 后重试、指标详情和返回。首轮视觉检查发现窄屏按钮需要横滚，改为纵向实例信息并以长实例名复验，按钮完整可见，触控高度至少 44px。单页从登录到打开指标没有发起完整进程清单请求。在独立 Java Collector 写入 51 个实例，浏览器分页、搜索和原进程页通过。
+- 执行 Rust `cargo build --release --locked --offline`、fmt、8 项单测与 Clippy；Java 离线构建及探针 SelfTest 均通过。测量与截图在主工程 `logs/infra-page.QO4QFl/final/`。此次未升级 7072。完整进程管理页和显式展开的指标实例选择器仍会加载原清单。
+
+### 4.26 进程和指标选择器按需加载，查询短时排队
+
+- Rust 新增租户内的服务名、进程列表、实例选择和详情四个查询视图。继续使用原表与读连接池。进程页按服务、实例和游标取 50 行，只在展开详情时读取选中实例的注册元数据。指标选择器支持搜索与前后翻页，保留历史实例与已提交查询的筛选条件。桌面和移动控制台共用一套分页逻辑。Java Collector 使用原接口并在浏览器分页。
+- 独立 HTTPS 双租户、内嵌 DuckDB，写入 10,000 个测试基础设施实例和 1 个普通应用实例。读完 10,001 个目录键并核对有序、无重无漏，验证租户隔离、角色、缺失详情、字面量查询及真实 OTLP 指标回读。样例包含三个服务，服务名视图返回 56 字节；大量不同服务名的下拉列表容量仍需另测。
+- 单客户端在同一 HTTPS 连接上顺序交替读取各接口，预热后各 30 次。原进程清单 1,735,176 字节、P95 20.25 ms；目录首屏 7,128 字节、2.71 ms；实例选择首屏 2,628 字节、1.55 ms；关键词唯一命中 131 字节、1.86 ms；展开一条详情 293 字节、2.74 ms。这里的测量为响应体字节和客户端 HTTP 耗时。
+- 双租户均分默认 8 个查询配额，单租户 4 个活动配额、2 个读连接。在 16 客户端持续交替读取列表、实例、详情与搜索的短测中，原立即拒绝策略返回 66 个 HTTP 200 和 414 个 503。复用限额准入逻辑后，等待区容量为 16，最长等待 100 ms，复测 480/480 成功、P95 18.79 ms；4 并发为 120/120 成功、P95 3.75 ms。读连接数保持 2。状态接口记录 476 次进入等待，结束时排队及累计拒绝均为 0，另一租户等待次数为 0。这组数据限于本机短查询。
+- Chrome 1440px 英文及 390px 中文实操搜索、翻页、选中不在首页的实例、展开详情、503 后重试、切换服务及历史实例。修正了展开选择器时的控件错位及同服务提交查询时清空搜索的问题；正常路径没有请求原全量清单。独立 Java Collector 以 51 个实例验证兼容路径。Rust 离线 release 构建、fmt、10 项单测与 Clippy 通过，Java 离线构建与 SelfTest 通过。原拒绝策略和新策略回执分别在主工程 `logs/process-page.xQnPcy/final/`、`logs/process-page.xQnPcy/candidate/`。本轮没有替换正在监听 7072 的服务。
+
+### 4.27 Redis 实例告警、调用定位及可选 HTTPS 通知
+
+- 设计及代码完成。Rust 的 `redis.rs` 复用同一套 SQL 计算命中率、命中、未命中和淘汰增量，`alerts.rs` 按实例触发和恢复并提供变化游标，`db.rs` 为 v2 增加可空的事件实例列。修改 `main.rs`、`otlp.rs`、单 HTML 和 `deploy/infra/redis.yaml`。告警可按实际触发窗口跳回实例，只在点击时查询显式标记目标的 Redis 客户端 Span。独立的 `scripts/forward-alerts.py` 用 SQLite 持久化投递进度，默认不开启。设计见第 12 节，配置见[部署指南](../mini-apm/deploy/infra/README.md#redis-alerts)。
+- 构建通过。Rust 使用本机 DuckDB 2.0.1，运行 `cargo fmt --check`、`cargo build --release --locked --offline`、`cargo test --release --locked --offline`（12 项）、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`。Java 使用 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh` 及 `java -cp "agent-core/target/agent-core.jar:bridge/target/bridge.jar:dist/agent/lib/asm-9.7.1.jar" mini.apm.agent.selftest.SelfTest`。在独立 19156 端口回归，真实 Node、Python 经两个 Java 服务的链路各 8 Span，父子关系、跨服务时间、隔离、4 个服务指标、慢请求和异常通过。
+- 本机端到端通过。独立 Redis 7 容器，官方 Contrib 0.138.0 校验 30 秒配置，实测临时改为 2 秒。末轮 `INFO stats` 和查询均为 25 命中、75 未命中、25% 命中率、1,312 个淘汰键。首次评估触发 2 条，重复评估新增 0 条，确认后两条均恢复。初测受测试键被淘汰干扰，调整施压和写入顺序，改用首次采集值为基线。标准 Python SDK 记录真实 Redis 调用，重复上报后仅匹配 1 条；其他实例、时段及租户、未标记调用和 MySQL 对照均不匹配。只有带指定属性的客户端 Span 才可关联，未做自动识别。
+- 本机 HTTPS Webhook 首次 503，重试的幂等键和内容相同，2 条触发和 2 条恢复投递成功，转发器重启后新增 0 条。另运行 `python3 scripts/check-redis-alerts.py --binary collector-rust/target/release/mini-apm-collector --output "$(mktemp -d)/redis-check"`，使用已有 OTLP Python 环境模拟 53 个实例，106 条告警跨页投递无遗漏。测试环境 Python 3.9 的 urllib3 提示 LibreSSL 兼容性警告，转发器实际使用标准库 HTTPS。未发送到外部接收方。
+- 在 Chrome 1440px 英文和 390px 中文下验证列表筛选、5 页前后翻页、编辑表单、503 后重试、告警到原窗口、指标到具体 Span，以及自动刷新期间保留上次手动查询的调用范围。四类原始 JSONL 各复制首条到隔离目录执行两次 JsonlMigrator，首轮各导入 1、次轮各跳过 1，原文件和样本哈希均未改变。重启读取 v2 样本库计数一致，另从末轮数据库副本重启核对 2 条事件、实例及时间戳。回执在主工程 `logs/redis-alert.fl83IH/{final,pages-ui,migration,backup-final,regression-final}/`。临时 Redis 容器已停止。
+- 7072 本机恢复。原 `logs/rotation-retest-0vlf9srf/soak-24h/` 的进程已退出，进度停在 22,537.55 秒，没有最终结果，无法认定轮换成功。确认端口空闲，校验本地 CA 与证书并离线备份两租户数据库。尝试临时 launchctl 启动返回 78，移除临时任务后改用本机会话后台进程，未安装开机服务。当前 release 快照监听回环 HTTPS 7072 和 OTLP 4318，未认证状态查询 401。分别向 18085 和 18086 发真实 500，API 和 Chrome 核对状态、堆栈、请求日志和应用 ERROR，同租户 Trace ID 和 Span ID 一致，跨租户链路 404、日志为空，审计记录匹配。回执在主工程 `logs/rotation-redis.71vkDh/pre-soak-500s.json`。
+- 长测进行中。北京时间 2026-12-12 20:13:54 在独立 53122 端口使用相同二进制快照启动 `python3 scripts/benchmark-rotation-soak.py`，参数 `--seconds 86400 --rotate-after 43200 --rate-per-tenant 12 --sample-seconds 10`，绑定本机测试 CA，完成脚本会再次向 7072 对应的两个演示应用发送 500。前 191 秒累计上报 4,580 次、查询和写入均 HTTP 200，上报 P95 上界 38 ms，链路查询 P95 上界 17 ms，收集端 RSS 峰值 413.8 MiB，各租户写入队列峰值 2/256，无失败或拒绝。下一步检查 `logs/rotation-redis.71vkDh/soak-24h/result.json`、换证窗口和末次 500。短时数据不作为全天结果，正式证书和远程合规审计仍需在交付环境验证。
+
+### 4.28 基础设施实例缺测告警和规则分页
+
+- 设计与代码完成。Rust 的 `db.rs` 为 v2 的 `alert_rules` 增加可空实例列；`alerts.rs`、`main.rs` 支持 `infra_missing`、轻量角标、规则搜索与独立游标。缺测只检查明确选择的目标，依靠采样时间判断。按最长窗口限定指标扫描，所有目标共用一次聚合和合并更新。单 HTML 支持中英文、实例行快捷创建或编辑、缺测窗口回跳和手机规则卡片。操作说明和验证命令见[部署指南](../mini-apm/deploy/infra/README.md#missing-metrics)。
+- 构建通过。Rust 执行 `cargo fmt --check`、`cargo build --release --locked --offline`、`cargo test --release --locked --offline`（14 项）、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`。首次增加规则页大小参数时误用原来的事件 limit 函数，修正为独立解析并限制 1–100 后通过。Java 执行 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh` 和 4.27 的 SelfTest 通过。
+- 本机端到端通过。在已有 OTLP Python 环境运行 `python3 scripts/check-missing-metrics.py --binary collector-rust/target/release/mini-apm-collector --contrib /tmp/mini-apm-infra.28yMwX/otelcol-contrib --output <新目录>`。真实主机采集间隔临时改为 2 秒。停报 1 分钟窗口，后台每 30 秒评估，末轮距最后样本 87.809 秒触发，确认后未重复，恢复采集后同事件于触发后 30.011 秒自动解除。检查规则写入权限、错误参数、角标、触发和恢复通知流、另一租户无记录。只有主机做了真实停报，其他目标复用同一逻辑。测试环境仍有 Python 3.9 的 LibreSSL 兼容性提示。
+- Chrome 1440px 英文和 390px 中文实操 54 个模拟 Redis 目标，验证基础设施搜索、两类列表独立翻页、规则筛选、从实例打开非当前页已有规则、新增、确认、查看缺测时间窗、停用关闭和 503 重试。Java 原接口未显示 Rust 专用入口，两种宽度均成功新建普通 P95 规则。另运行 `scripts/check-redis-alerts.py` 回归 106 条告警和通知去重。用临时脚本复验四类 JSONL 首行样本各导入 1 条，再次各跳过 1 条，原件和样本 SHA-256 不变。重启读取缺测事件库与上一版 v2 Redis 库的独立副本，事件、实例和时间戳匹配。
+- 独立双租户 HTTPS，内嵌 DuckDB，单租户 1,000 条模拟缺测规则加 3 条内置规则。逐页取回 1,003 个唯一规则 ID。单连接预热后每项 30 次，原角标请求 259,178 字节、P95 4.39 ms，`view=badge` 为 66 字节、0.45 ms。固定 25 条事件，原全量规则响应 268,442 字节、7.04 ms，规则首屏 25 条为 16,302 字节、2.06 ms。16 客户端交替读取角标、首屏与关键词查询，预热后 480/480 成功、P95 18.83 ms。重复手动评估 P95 91.54 ms，未新增重复事件。缺测压测没有同规模真实指标流，不能据此估算持续写入时的评估延迟。
+- 回执在主工程 `logs/infra-missing.ifoDNP/` 下的 `live-final/result.json`、`bench/timings.json`、`ui-polished/`、`java-test/`、`redis-upgrade/` 和 `restored/`。本轮未替换运行中的 7072 与 53122。长测进程 16911 和 16925 在 20:29 仍在运行，尚未到轮换时间。上轮 Quack 扩展目录不存在，本轮仅验收内嵌存储。下一步在 Quack 校验批量合并更新并压测有负载的采集缺口，补充通知静默与路由。
+
+### 4.29 维护期静默、Webhook 路由和投递历史
+
+- 设计及代码完成。Rust `schema.sql` 和 `silences.rs` 在租户库中增加维护窗口和基于通知到期时间的游标，`main.rs`、`alerts.rs` 接入管理及查询 API。保留原始告警时间线和状态。共享单 HTML 在 Rust 告警中心增加中英文静默管理。独立的 `scripts/forward-alerts.py` 保留单地址模式，另支持每个租户最多 8 个独立接收地址，可按服务、实例、规则、指标、级别选择，增加 SQLite 尝试记录和只读历史查询。无新增运行依赖。配置见[告警分流与维护静默](../mini-apm/deploy/infra/README.md#alert-routing-and-silences)。
+- 构建通过。DuckDB 2.0.1 本地环境执行 `cargo fmt --check`、`cargo build --release --locked --offline`、`cargo test --release --locked --offline`（16 项）、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`。Java 执行 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh` 和 4.27 的 SelfTest 通过。`git diff --check` 通过。
+- 本机双租户 HTTPS 端到端通过。在现有 OTLP Python 环境运行 `python3 scripts/check-alert-routing.py --binary collector-rust/target/release/mini-apm-collector --output <新目录>`。三条接收路径仅使用本机测试服务器。校验权限、错误参数、跨租户取消 404、审计、原因脱敏、提前取消及 1 分钟自然到期。原始流 8 条变化，静默期触发又关闭的 2 条保留在原始流。投递按配置筛选和分发后 6 次 HTTP 204，另有 4 次故意返回的 503。故障期间另一接收器先成功，恢复后同键补发。重启转发器无重复。投递历史和本机接收器记录一致，未携带查询凭据。原单地址 `scripts/check-redis-alerts.py` 的 106 条告警重试及分页回归通过。Python 环境仍有 urllib3 的 LibreSSL 提示。
+- Chrome 英文 1440px 和中文 390px 实测创建、冲突提示、列表翻页、取消、历史筛选、模拟 503 后重试。Java 独立收集端未显示 Rust 专用入口，两种尺寸均可创建普通规则。8 个并发请求写同一服务静默，1 个成功、7 个 HTTP 409。临时 SQLite 预置 10,000 行，模拟成功写入下一条后记录仍为 10,000 行，历史单次上限 1,000 条。复制两份测试库分别重启两次，核对历史、计划中的 11 条窗口及通知流。另在隔离目录重复执行四类 JSONL 首行迁移，首轮各导入 1、次轮各跳过 1，原文件和样本哈希保持一致。
+- 回执位于主工程 `logs/alert-routing.5A4GXC/{final,redis-final,chrome,java,limits,restored-initial,restored-chrome,migration}/`。本轮测试为嵌入式 DuckDB，未验证 Quack、外部值班平台或实际人员阅读。未替换 7072 或长测快照，旧版转发器不会执行静默策略，发布需同步升级。20:39 双租户长测进程仍存活，已运行 1,513 秒，累计 36,178 次上报，未发生写入失败或拒绝。轮换和最终回执仍待核对。后续补 Kafka 消费积压与告警升级策略。
+
+### 4.30 Kafka 消费组积压、分区完整性与告警回跳
+
+- 设计和代码完成。新增 [kafka.yaml](../mini-apm/deploy/infra/kafka.yaml)、Rust `kafka.rs` 和 `scripts/check-kafka-lag.py`。更新 `main.rs`、`queries.rs`、`db.rs`、`alerts.rs`、`silences.rs`、共享单 HTML、`scripts/forward-alerts.py` 和中英文说明。沿用 OTLP、v2 指标存储及现有写队列，应用探针不变。事件表增加可空消费组和主题列。按集群、消费组和主题独立触发及恢复，缺失、过期、负数和不完整采样保留状态。Webhook 可按消费组或主题路由。[部署及验证](../mini-apm/deploy/infra/README.md#kafka-consumer-lag)
+- 构建通过。DuckDB 2.0.1，执行 `cargo fmt --check`、`cargo test --release --locked --offline`（17 项）、`cargo build --release --locked --offline`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`。Java 执行 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh` 和 4.27 的 SelfTest 通过。
+- 本机端到端通过。执行 `docker pull apache/kafka:3.9.1` 和 `python3 scripts/check-kafka-lag.py --binary collector-rust/target/release/mini-apm-collector --contrib <otelcol-contrib> --output <新目录>`。Contrib 0.138.0 校验默认 30 秒配置，临时改为 2 秒实采。单节点 Kafka 的 orders 主题 2 个分区，真实写入和消费 100 条，命令行与查询的积压均从 100 到 0。阈值 50 只有一个事件，确认、重复评估、同事件恢复和两租户隔离通过。partial 组只提交分区 0，明细之一为 −1，界面显示 1/2 和采样不完整，未误报为零。按组和主题匹配验证了通知数据和本地路由判断。另执行 `scripts/check-alert-routing.py` 和 `scripts/check-redis-alerts.py`，多路静默与 106 条 Redis 告警回归通过。
+- Chrome 英文 1440px 和中文 390px 用上述两组及另 26 个模拟组实测。模拟 OTLP 重发两次，列表仍为 28 组。验证筛选、25+3 翻页、缺测详情、图表数据表、切换窗口、503 重试、告警编辑控件及原时间窗回跳。初测故障注入与切换窗口请求重叠，改为等待对应请求后再注入。消费命令改为读取 100 条后正常退出。末轮中英文均通过。Java 两种屏宽普通规则兼容性通过。四类 JSONL 各复制首行后运行两次 JsonlMigrator，首轮各导入 1 条，重放各跳过 1 条，原文件和副本哈希未变。实采库副本重启两次，逐点核对曲线和通知时间线相同，中文桌面和英文手机均显示最新 0、峰值 100。
+- 本机查询对照。用本地 DuckDB C API 在隔离库生成 1,000 组 × 4 分区 × 60 个采样时刻，间隔 30 秒，另加 60 条主题元数据。比较本轮 Kafka 初版逐行解析标签与先取不同标签、选择目标再关联明细的版本。相同二进制构建参数、同一库、回环 HTTP、无并发写入。串行各 12 次，列表和详情中位数分别从 28.58 / 27.81 ms 降至 10.93 / 10.08 ms。16 并发交替请求列表和单组详情，每轮各 160 条，按先后相反顺序再测一次。初版两轮分别有 76 和 72 次 HTTP 503，成功请求 P95 为 230.04–239.34 ms。优化后两轮各 320 条均返回正确数据，列表 P95 为 92.50 / 93.29 ms，详情 P95 为 91.87 / 92.97 ms，合计吞吐各约 183 次/秒。按约 50 ms 间隔采样收集端 RSS，峰值从 253.02 / 264.81 MiB 降至 216.64 / 219.25 MiB。短测结果不代表持续混合读写容量。
+- 回执在主工程 `logs/kafka.aTUPRZ/{verify,final,restored,java-final,migration,volume,routes,redis}/`。有 Python urllib3 的 LibreSSL 环境提示。临时 Kafka 已停止，未替换 7072 或正在执行的长测快照。20:55 长测约 41 分钟，两个租户写入失败和拒绝均为 0，队列峰值各 3，收集端采样峰值 596.875 MiB。证书轮换及最终结果仍待实测。Kafka 未验证远程 TLS/SASL、多节点故障切换、Quack 或单个消费组消失告警。后续补单组缺测及未确认告警升级。
+
+### 4.31 Kafka 消费组完整采样缺测
+
+- 设计、代码及构建完成。更新 Rust `alerts.rs`、`kafka.rs`、`db.rs`，共享单 HTML 和 `scripts/check-kafka-lag.py`。v2 规则表增加可空消费组、主题列。新规则精确匹配集群、组与主题，复用趋势图的分区完整性判断，按每条规则窗口分别检查，批量合并事件状态。普通 Kafka 积压阈值及整体实例缺测仍独立工作。中英文详情可直接新增或找到已有规则。已同步设计、商用路线图、双语 README 和[部署说明](../mini-apm/deploy/infra/README.md#单个消费组缺测)。
+- 使用本地 DuckDB 2.0.1 执行 `cargo test --release --locked --offline`（18 项）、`cargo build --release --locked --offline`、`cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`。Java 离线构建及 SelfTest 与 4.30 相同。单测验证包含边界、不同窗口、未来点、相似组名、分区不全、事件去重、规则改目标及搜索。均通过。
+- 本机端到端通过。在 OTLP Python 环境执行 `python3 scripts/check-kafka-lag.py --group-watch --binary collector-rust/target/release/mini-apm-collector --contrib <otelcol-contrib> --output <新目录>`。独立 Docker Kafka 3.9.1、Contrib 0.138.0（实采 2 秒）、双租户 HTTPS 和内嵌 DuckDB。复核 100 条消息消费后积压回零。仅删除临时集群内 order-workers 组，partial 组同主题持续上报。1 分钟窗口，最后完整采样后 76.510 秒后台触发，集群规则未触发。确认后仅重建分区 0 的位点，保持已确认。补齐两个分区后自动恢复。可投递变化流同事件触发与恢复各一次，另一租户无事件。此轮未发外部通知。
+- Chrome 1440px 英文及 390px 中文操作模拟双主题和重复 OTLP 上报。验证从详情新建、分页、搜索、筛选、确认、回跳、503 重试、重开同一规则和停用关闭，原集群规则仍启用。Java 双屏普通规则回归通过。四类 JSONL 首行副本两次迁移，首轮各导入 1，次轮各跳过 1，原件和样本哈希不变。4.30 与本轮实采数据库副本分别重启两次，原有变化流和规则保留，分别 4 和 6 条规则。
+- 本地隔离库 24 万条分区样本，1,000 个有效消费组和 100 个缺测组，合计 1,100 条 60 分钟规则。回环 HTTP 串行调用 20 次 `POST /api/alerts/evaluate`，首次精确触发 100 个缺测组，后续新增 0，整批中位耗时 75.53 ms，P95 为 85.99 ms。仅为本机无并发写入的短测。
+- `scripts/check-missing-metrics.py` 实际停止并重启主机接收器，88.617 秒触发，确认、恢复与租户隔离通过。回执在主工程 `logs/kafka-watch.ah6kU2/{real,ui,host,volume,restored-real,restored-final,migration,java}/`。Python urllib3 有 LibreSSL 提示，Kafka 测试容器启动时客户端短暂重试后成功。未验证多节点 Kafka、Quack、消费者处理进度停滞或客户 Webhook。未替换 7072 和双租户长测，21:03 原长测仍在运行，证书轮换待验收。后续补未确认告警自动升级。
+
+### 4.32 未确认告警自动升级
+
+- 设计及代码完成。Rust `main.rs` 与 `silences.rs` 增加只读升级候选及按 ID 复查，沿用租户鉴权、审计、静默。转发器 `scripts/forward-alerts.py` 支持按接收器配置 `escalateAfterMinutes`，在每次升级请求及重试前复查状态。成功后在 SQLite 记录仍需跟踪的事件，按接收器独立补发恢复和关闭。未调整 DuckDB 表、原始变化流、告警状态或应用探针。新增 `scripts/check-alert-escalation.py`，同步设计、路线图、双语 README 及[配置示例](../mini-apm/deploy/infra/README.md#escalation-for-unacknowledged-alerts)。
+- 构建通过。DuckDB 2.0.1 执行 `cargo test --release --locked --offline`（19 项）、`cargo build --release --locked --offline`、`cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`、`git diff --check`。单测验证触发时静默、截止时间处静默、超时边界、确认、分页、原始变化流不变及终态。
+- 本机双租户 HTTPS 实测通过。在已有 OTLP Python 环境执行 `python3 scripts/check-alert-escalation.py --binary collector-rust/target/release/mini-apm-collector --output <新目录>`。首级、1 分钟升级、3 分钟升级三个本机接收器。连续模式首次升级在触发后 60.373 秒发出。HTTP 503 后同键重试成功，另一个接收器请求在返回 503 前确认事件，未再投递。静默解除后补发仍未确认的超时事件，升级后恢复或关闭只通知已有成功回执的升级路径。共 20 次 HTTPS 请求，首级 12 次成功，二级 6 次成功、故意返回 503 两次，三级未提前触发。未等待 3 分钟实发。查询权限、错误配置、租户隔离及 `--history 20` 对账通过。部署示例替换为本机地址后校验出两条普通路径及 5、15 分钟两级配置。
+- 额外回归。隔离库通过 DuckDB C API 构造 105 条超时事件，分两页升级，重启转发器后新增 0，收集端重启后模拟全部恢复，发送 105 条恢复，再次重启新增 0。210 个幂等键各不相同，待跟踪回执归零。在前一版转发器 SQLite 副本上重复，旧的 10 条尝试、3 条进度和 6 条普通通知回执均保留，原文件哈希不变。`scripts/check-alert-routing.py`、`scripts/check-redis-alerts.py` 原有静默、故障分流、重试及 106 条告警回归通过。
+- 回执位于主工程 `logs/escalations.Yhxo7b/{real,bulk,upgrade,routing,redis}/`。urllib3 提示当前 Python 使用 LibreSSL。未联系外部值班平台，不能证明人员阅读。最终状态检查后已发出的请求无法撤回，接收器仍需按幂等键去重。未替换 7072 或 24 小时长测快照。21:11 长测运行约 57 分钟，两个租户写入失败和拒绝均为 0，队列峰值各 3，收集端采样 RSS 峰值 597.14 MiB，轮换和最终验收未完成。后续补主机磁盘 I/O 与网卡吞吐指标、轮值计划。
+
+### 4.33 主机磁盘 I/O 与网卡监控
+
+- 设计和代码完成。新增 Rust `host_io.rs`、`scripts/check-host-io.py`。更新 `deploy/infra/host.yaml`、Rust `main.rs`、`queries.rs`、`db.rs`、`alerts.rs`、`silences.rs`、`scripts/forward-alerts.py` 和共享单 HTML。应用探针、默认存储、原始查询协议不变。主机概览按需取数。磁盘与网卡可按设备搜索、分页、查曲线、配置峰值告警并回看触发窗口。[中英文使用与部署](../mini-apm/deploy/infra/README.md#host-io)
+- 构建通过。使用本机 DuckDB 2.0.1 动态库，执行 `cargo test --release --locked --offline`（20 项通过）、`cargo build --release --locked --offline`、`cargo fmt --check` 和 `cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`。主工程离线 `bash scripts/build.sh` 和 `mini.apm.agent.selftest.SelfTest` 通过。未增加依赖。
+- 本机实采。Contrib 0.138.0 校验 host 配置并运行。执行 `scripts/check-host-io.py --binary collector-rust/target/release/mini-apm-collector --contrib /tmp/mini-apm-infra.28yMwX/otelcol-contrib --output <独立目录>`。双租户 HTTPS，2 秒采样，32 MiB 临时文件写入并同步。使用原始 OTLP 纳秒时间与计数差独立复算两块磁盘的吞吐、IOPS、平均耗时和 lo0 的收发、错误与丢包速率。首轮 1 MiB/s 测试阈值被其他回环流量持续超过，恢复等待超时。改为 128 MiB TCP 回环流量、测试阈值 24 MiB/s，第二轮收发峰值均为 72.06 MiB/s。查询优化后再跑一轮完整实采通过。触发、确认、重复评估、自动恢复、通知变化、非法参数、权限和租户隔离通过。测试阈值不影响产品默认值。现有 `check-redis-alerts.py` 和 `check-alert-escalation.py` 回归通过。测试环境有 urllib3 的 LibreSSL 警告。
+- 存储和界面回归通过。对新库和旧 v2 Kafka 测试库副本各启动两次。新库曲线与事件逐项相同，旧库保留 6 条规则、2 个事件和 4 条变化。4 类 JSONL 各抽 1 行用 JsonlMigrator 首次导入、重复跳过，原件与样本哈希不变。Chrome 1440 英文、390 中文检查主机概览、55 个设备（含 28 个模拟接口）的分页和字面筛选、空结果、图例、数据表、503 后重试、规则保存和事件回跳。Java 页面普通规则操作通过。
+- 查询优化。实采同一数据集的原始响应 4,914,047 字节，主机概览 1,618,036 字节，未压缩缩减 67.07%。以本地 DuckDB C API 构造单租户 28 个网卡 × 3,001 时刻 × 2 方向 × 3 指标，共 504,168 行，间隔 30 秒。独立 HTTP 端口 4 客户端共 48 次请求（16 次目录、32 次详情）。核对每次详情保留最新 3,000 点并标记截断，抽查首点时间与末点速率。按标签预聚合目录、先筛设备再分组后，128 MB、1 线程、1 读连接的 P95 由 1,307 ms 降至 622 ms。以下为短测，RSS 每 150 ms 采样，仅含收集端进程，未测并行写入和长期稳定性。
+
+| DuckDB 预算 MB / 线程 / 读连接 | 查询 P95 | RSS 采样峰值 | 完成请求 |
+| --- | ---: | ---: | ---: |
+| 128 / 1 / 1 | 622 ms | 192.1 MiB | 48/48 |
+| 192 / 2 / 1 | 358 ms | 242.5 MiB | 48/48 |
+| 256 / 2 / 2 | 345 ms | 339.7 MiB | 48/48 |
+| 384 / 4 / 2 | 253 ms | 464.6 MiB | 48/48 |
+| 单租户引擎默认 / 默认 / 2 | 264 ms | 725.1 MiB | 48/48 |
+
+- 192/2/2、192/4/1、256/4/2 仍出现 HTTP 503。用 192 MB、4 线程直接执行优化前 SQL 复现 DuckDB 内存分配失败。保留原运行默认值，部署说明补单租户小机器参数。回执位于主工程 `logs/host-io.nf48B8/{burst,final,volume,ui-final,migration,redis-alerts,alert-escalation}/`。未替换 7072 和长测快照。21:28 本地 CA 长测已运行约 74 分钟，双租户写入失败和拒绝均为 0，队列峰值各 3，收集端采样 RSS 峰值 597.14 MiB，尚未轮换。下一步验证 Linux 设备、混合写入下的内存余量及轮值表。
+
+### 4.34 主机设备低内存查询与混合读写
+
+- 设计与实现完成。4.33 同一份 504,168 行网卡数据副本复现 192/2/2、192/4/1、256/4/2 的 503。DuckDB 分段 profiling 显示，4 线程下仅筛选 18,006 行时原查询缓冲区峰值约 223 MiB。Rust `host_io.rs` 对设备名做字面量预筛，保留带转义的 JSON，再按设备和方向精确匹配。标签、元数据分阶段多字段提取。详情和告警共享换算规则。未调整数据库、应用探针、界面、运行默认预算和准入阈值。
+- 构建通过。执行 `cargo test --release --locked --offline`（21 项通过，新增带引号、反斜杠、Unicode 转义及相似设备名的查询和告警测试）、`cargo build --release --locked --offline`、`cargo fmt --check` 和 `cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`。现有 `scripts/check-otlp.py` 仅扩展测试夹具可选预算参数，使用默认参数单独跑过 HTTPS OTLP 验证。
+- 原夹具单租户 4 并发、48 次只读 HTTP 请求，三组曾失败配置现在各通过 48 次，P95 依次为 110.58、85.91、67.02 ms，RSS 采样峰值依次为 218.78、224.13、275.20 MiB。128 MB、1 线程、1 读连接时 P95 由 622.22 降至 178.61 ms，RSS 采样峰值由 192.08 降至 114.91 MiB。未修改默认参数。新旧二进制分别查询同一批 OTLP 数据库副本，64 组目录、分页、筛选、空设备及详情的规范化 JSON 哈希一致。
+- 新增 [benchmark-host-io.py](../mini-apm/scripts/benchmark-host-io.py)，在本机 OTLP Python 环境按[复现方法](production-ingest.md#主机设备并发读写)分别执行 `--kind network --clients 4 --requests 480`、`--kind disk --clients 4 --requests 480` 和 `--kind network --clients 16 --requests 2400`。每轮独立双租户 HTTPS、内嵌 DuckDB，每租户 192 MB、2 线程、2 读连接。单租户读写，另一租户检查目录隔离。预置 504,168 点，每个响应核对哈希。三轮写队列峰值均为 1 批，最终字节数和深度归零，无失败、拒绝或回滚。16 客户端一轮实际入库 9,632 个 Span、9,632 条应用错误及 514,402 点指标（含预置）。RSS 为整个收集端进程的混合读写阶段采样峰值。
+
+| 类型 / 客户端 | 查询次数 | 查询 P95 | 查询每秒 | 上报请求 | 上报 P95 | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 网卡 / 4 | 480 | 113.44 ms | 59.42 | 384 | 25.87 ms | 364.03 |
+| 磁盘 / 4 | 480 | 114.74 ms | 57.74 | 348 | 33.60 ms | 355.52 |
+| 网卡 / 16 | 2,400 | 351.75 ms | 59.30 | 1,806 | 26.82 ms | 423.23 |
+
+- 本机真实 Contrib 验证 `scripts/check-host-io.py` 的第一轮与 16 客户端压测重叠，21:34:48 至 21:35:26 实测 lo0 仍超过 24 MiB/s，故自动恢复等待超时。保持 24 MiB/s 阈值，错开压测后复测，收包峰值 68.12 MiB/s，计数器复算、告警触发、确认、自动恢复与租户隔离均通过。OTLP Python 环境有 urllib3 的 LibreSSL 警告。
+- 回执在主工程 `logs/iomem.KtrsQz/{volume,network,disk,network16,otlp,real,quiet}/` 和 `compare.json`。本轮为本机短测，最长混合读写 40.48 秒。未验证 Quack 远端和 Linux 的同等负载。未替换 7072 或长测快照。21:37 本地 CA 长测进程仍运行，约 83 分钟，两租户写入失败与拒绝均为 0，队列峰值各 3，采样 RSS 峰值 597.14 MiB。尚未轮换证书。后续补设备与进程的关联、轮值计划。
+
+### 4.35 告警轮值与跨班恢复
+
+- 设计和代码完成。新增 `scripts/_on_call.py`、`scripts/check-alert-rotation.py`，修改 `scripts/forward-alerts.py`。更新中英文 README、设计与商业路线图。独立转发器支持每周轮班、跨周、时区、临时替班和离线预览。普通通知、升级通知各自按最早可投递时间选人，恢复和关闭发给原接收成员。成员归属与成功回执在本地 SQLite 同一事务持久化。旧固定地址模式保留。无需更新 Java、Rust、应用探针或 DuckDB。[配置和复现](../mini-apm/deploy/infra/README.md#on-call-rotations)
+- 构建与自测。主工程执行 `python3 -m py_compile scripts/_on_call.py scripts/forward-alerts.py scripts/check-alert-rotation.py` 通过。使用已有 OTLP Python 3.9 环境和本地 Rust release 二进制，分别运行 `python3 scripts/check-alert-rotation.py`、`python3 scripts/check-alert-routing.py`、`python3 scripts/check-alert-escalation.py`，均附 `--binary collector-rust/target/release/mini-apm-collector --output <新的本机目录>`。三项 HTTPS 回归通过，urllib3 仍提示本机 Python 使用 LibreSSL。
+- 双租户、四个本机 HTTPS 路径。检查上海周一跨周边界、纽约冬夏偏移、临时替班起止、无效时间、重叠、重复成员和未知成员。旧班故障两次返回 400，新班仍收到新事件。修复后沿用原幂等键补发。静默取消后按解除时刻选择新班，未确认满一分钟后通知二线。移除原接收成员时两条路径都阻止误投并保留回执，恢复配置后主值和二线各收到一次真实 OTLP 指标恢复通知。共 12 次尝试、10 次成功，历史与请求一致，其他租户无记录。状态库无明文 Webhook URL，交班后归属与升级回执均清空。
+- 从 4.32 测试 SQLite 拷贝升级，旧 20 条历史、进度与投递回执仍在，原文件 SHA-256 不变。使用文档所列配置在 12:30 与 13:00 离线预览，分别命中替班和原班。跨页实发 105 条触发和 105 条关闭，对应成员一致，210 个独立幂等键。两次重放投递均为 0。回执在主工程 `logs/on-call.rjjtNh/{real,routing,escalate,upgrade}/`。
+- 仅验证回环服务。外部平台实际收件、人员确认和控制台排班编辑待做。未替换 7072 和本地 CA 长测快照。21:44 长测运行约 90 分钟，双租户写入失败与拒绝均为 0，队列峰值各 3，收集端 RSS 采样峰值 597.14 MiB，尚未执行中途证书轮换。后续继续进程关联和数据库慢查询。
+
+### 4.36 Linux 主机进程与应用实例关联
+
+- 设计与代码完成。三种探针的 `ProcessInfo.java`、`mininode.js`、`mini_python/__init__.py` 新增可选注册摘要。独立 `scripts/collect-linux-processes.py` 仅采指定进程，复用 OTLP 通道。Rust `main.rs` 和 `host_process.rs` 做租户内双向查询，单页 `index.html` 支持中英文目录、四项曲线、实例指标与链路跳转。未改存储结构、链路增强或默认部署。同步中英文 README、设计、路线图和[接入说明](../mini-apm/deploy/infra/README.md#linux-process-metrics)。
+- 构建和自测通过。主工程执行 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh`、`java -cp "agent-core/target/agent-core.jar:bridge/target/bridge.jar:dist/agent/lib/asm-9.7.1.jar" mini.apm.agent.selftest.SelfTest`、`node --check node-agent/mininode.js`、`python3 -m py_compile scripts/{benchmark-tenants,check-otlp,check-host-process,collect-linux-processes}.py python-agent/mini_python/__init__.py`。在 `collector-rust` 使用本机 DuckDB 2.0.1 和对应 rpath 执行 `cargo test --release --locked --offline`（22 通过，含 PID 复用、错误 PID 和重复注册）、`cargo build --release --locked --offline`、`cargo fmt --check` 和 `cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`。
+- 实测通过。主工程 OTLP Python 环境执行 `python scripts/check-host-process.py --binary collector-rust/target/release/mini-apm-collector --output <新目录>`。初次 Docker 内域名解析到代理地址，TLS 握手失败。改用 host-gateway，测试脚本 `benchmark-tenants.py`、`check-otlp.py` 仅在显式开启时为临时证书增加 Docker 域名，保留校验。三个独立 Linux 应用容器均为 PID 1，各用一个共享对应 PID 命名空间的采样器。Java、Node、Python 分别收到 4、5、6 个采样时间点，首点 CPU 为空，其后 CPU、RSS、线程与文件描述符均有值。实测目录分页、字面搜索、双向关联、错误 ID 400、上报令牌查询 403 和租户 B 无数据。另用 `docker run --rm --network none --pull=never -i --user 65534:65534` 运行 Python 3.12 临时检查，验证同用户子进程退出、切换 PID 文件、模拟基线过期、无效文件和 FIFO 跳过，以及上报不含命令行和原始标识。
+- 默认回归 `python scripts/check-otlp.py --binary collector-rust/target/release/mini-apm-collector --output <新目录> --otlp-port <空闲端口>` 通过。真实 GET /orders/42 返回 500，对应请求日志、RuntimeError 和应用 ERROR 与链路匹配。测试环境 urllib3 仍提示 LibreSSL。此项使用独立 OTLP 示例，未重跑多语言八段链路。
+- Chrome 用实测库副本、27 个补充分页样本和一个旧版注册检查中英文 1440、1280、390 px 页面。初测跳转时浏览器测试 URL 匹配表达式不正确，改为核查目标路径和查询参数后通过。验证筛选、25+5 翻页、空状态、曲线、过期断点、图例、数据表、503 重试、链路时间窗和反向跳转。Java Collector 的共享页面兼容检查通过。实测回执与截图在主工程 `logs/host-process.hPn70q/{final,ui3,otlp}/`。
+- 只验证本机 Linux 容器，尚未验证不同生产权限和跨主机部署。主机停报依据实例下的全部指标，不能分辨单个采集器中断。没有替换 7072 或长测二进制。22:01 本地 CA 双租户长测约 107 分钟，两个队列当前均为 0、峰值各 3，写入失败、拒绝和回滚均为 0，收集端采样 RSS 峰值 597.14 MiB。证书轮换尚未发生。后续补数据库慢查询关联与采集源停报诊断。
+
+### 4.37 慢 SQL 指纹、P95 与 Span 定位
+
+- 设计和代码完成。更新 Java `Tracer.java`，移除驱动调试字符串和连接 URL，按驱动尝试读取模板。新增 Rust `slow_sql.rs` 与 `scripts/check-slow-sql.py`，修改 `main.rs`、`ingest.rs`、`otlp.rs`、`analytics.rs`、`queries.rs`。按引擎与规范化语句生成指纹，聚合慢查询、纠正拓扑的固定 H2 名称并提供按耗时和错误过滤的明细。新旧协议共用流式队列体积计数。共享 `index.html` 增加中英文排名、明细翻页与 Span 跳转，旧 Java Collector 保留原表格。未新增依赖或数据库字段。已同步中英文 README、设计、商业路线图和[部署说明](production-ingest.md#慢-sql-与链路定位)。
+- 主工程 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh`、`java -cp "agent-core/target/agent-core.jar:bridge/target/bridge.jar:dist/agent/lib/asm-9.7.1.jar" mini.apm.agent.selftest.SelfTest`、`python3 -m py_compile scripts/check-slow-sql.py` 通过。在 `collector-rust` 使用本机 DuckDB 2.0.1，执行 `cargo test --release --locked --offline`（24 项通过，含旧 JDBC 读时隐藏与原文未改）、`cargo build --release --locked --offline`、`cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings` 通过。
+- 双租户 HTTPS 执行 `python scripts/check-slow-sql.py --binary collector-rust/target/release/mini-apm-collector --output <新目录>`。真实 SQLite 延迟函数由 Python OpenTelemetry SDK 以新旧数据库字段上报，2 次归同组，最大 126.60 ms。模拟 PostgreSQL JDBC 31 个 Span，重放后仍为 31 次，错误 2 次，P95 300 ms，按相同耗时稳定翻页，详情、服务、窗口、角色 403、无效筛选 400、租户隔离及 Redis 排除均通过。响应无测试敏感标记。另开 1 MiB 队列发送 635,121 字节、5,000 个短 JDBC Span，规范化后超限返回 413，确认无部分写入，随后 2 个 Span 正常写入。
+- 临时回环实例，使用组装探针副本和实际演示服务 8081–8084，未调用停止已有进程的脚本。实际请求 `/api/node`（`2b0b8e0e619f656c4d06164d94051544`）和 `/api/py`（`bc5b0d7c433d4ac89569a39df4e46ed1`）各 8 Span，验证 HTTP 出口父子关系、时间顺序、H2 的 3 个 JDBC 子节点和指纹。M1 隔离、四种服务的注册与指标、慢请求、真实 500 及异常栈通过。中间一次在错误片段到达前读取，重开测试库副本确认 500 已入库，临时脚本改为显式等待错误与慢请求后通过。另跑 `scripts/check-otlp.py`，真实 500 的请求日志、RuntimeError、应用 ERROR 与 Trace/Span ID 一致。测试环境 urllib3 仍提示 LibreSSL。
+- Chrome 检查 1440、1280 和 390 px 中英文页面。初测连续打开时短暂显示前一条链路，已清空加载中的旧详情。复测 25+6 条翻页、阈值与错误过滤、空态、调用和链路两处 503 重试、精确 Span、返回保留筛选及服务切换通过。临时脚本曾与 Python 标准库 queue 同名，改名后最终版重测通过。Java Collector 另用临时 JDBC 记录验证中英文移动和桌面表格、链路、告警兼容。
+- 本机短时只读压测。临时库额外插入 30 万条合成 JDBC Span，1 万个指纹，DuckDB 128 MiB、2 线程、1 个读连接，8 个 HTTP 客户端并发发出 12 次总览和 36 次明细查询。标签预筛前 P95 279.86 ms，RSS 采样峰值 112.27 MiB。预筛后两轮 P95 183.41 / 188.45 ms，RSS 峰值 116.72 / 118.86 MiB，均为零失败。主机缓存和运行负载会影响结果，未覆盖并发写入或远端存储。回执与截图在主工程 `logs/sql.xDKYKP/{accept,chain3,ui5,java,otlp2,volume,volume2,volume3}/`。
+- 未替换 7072 或原长测快照。22:15 本地 CA 长测运行约 122 分钟，队列峰值各 3，写入失败、拒绝与回滚均为 0，采样 RSS 峰值 597.14 MiB，尚未轮换。真实 MySQL、PostgreSQL 驱动模板读取和执行计划待验证。下一步补采集源独立停报诊断及数据库实例指标关联。
+
+### 4.38 主机与进程采集源独立停报
+
+- 设计和代码完成。新增 Rust `host_sources.rs`、`scripts/check-host-sources.py`，更新 `alerts.rs`、`main.rs`、共享 `index.html` 和中英文 README、设计、商业路线图。主机和进程采集分别按 `infra_host_missing`、`infra_process_missing` 判断。保留实例整体规则，同一次评估扫描三个窗口类型，未配置来源规则时不解析来源元数据。采集状态与告警使用同一分类条件。新页面提供时段覆盖、最近样本、分时明细、告警新建与原规则编辑，点击事件回到触发窗口。未新增依赖、采集进程或数据库字段。[接入与范围](../mini-apm/deploy/infra/README.md#host-data-sources)
+- 主工程执行 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh`、`java -cp "agent-core/target/agent-core.jar:bridge/target/bridge.jar:dist/agent/lib/asm-9.7.1.jar" mini.apm.agent.selftest.SelfTest`、`python3 -m py_compile scripts/check-host-sources.py` 通过。Rust 使用本机 DuckDB 2.0.1 与对应 rpath，`cargo test --release --locked --offline`（25 项，含不同窗口、边界、无效来源、未来点、禁用与切换）、`cargo build --release --locked --offline`、`cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings` 通过。首次 Clippy 报测试语句包含无效的同文替换，已移除。
+- 主工程 OTLP Python 环境运行 `scripts/check-host-sources.py` 两轮和 `scripts/check-missing-metrics.py` 一轮，均用 `--binary <本机 release 副本> --contrib /tmp/mini-apm-infra.28yMwX/otelcol-contrib --output <新目录>`。临时双租户 HTTPS 收集端，Contrib 0.138.0 采本机，Linux Docker 采样器观察容器自身 PID 1。共用同一个实例名，两个来源每 2 秒采集，规则窗口 1 分钟。主机单独停报两次分别在 87.682 和 86.327 秒后触发，进程单独停报两次分别在 89.557 和 89.861 秒后触发。第二轮主机断报窗口仍有进程 RSS 29 点，反向窗口有主机 7,770 点。确认不重复触发、后台恢复、事件变更、整机不误报、跨租户无数据、无效规则 400 和权限 403 均通过。原整机规则单独停报 86.762 秒触发并恢复。测试环境仍提示 urllib3 与 LibreSSL 兼容警告。
+- 本机回环 HTTPS 复用 `check-alert-routing.py` 测试逻辑，临时将两类主机来源接到 ops 路由，验证真实接收、维护静默、503 重试、到期释放、重放与审计，未投递外部系统。Chrome 在真实回执库副本补入 28 条分页规则，检查 1440、1280、390 px 中英文查询、分时明细与刷新、503 重试、跨页编辑匹配、事件时间窗、规则筛选与新增，Java 版共享页面兼容检查通过。初测 URL 通配符未匹配实际地址，且补入的未来时间规则挤走新增规则，改用参数匹配及名称查询复测通过。回执和截图在主工程 `logs/sources.ubTAEn/{live,final,existing,routes,ui4,jfinal}/`。
+- 此处监测同一实例中的来源类型，同来源多副本或多个 PID 仍共用状态。未在客户机群或 Quack 验证，也未替换 7072 和长测快照。22:26 本地 CA 双租户长测进程仍运行，约 133 分钟，队列当前均为 0、各自峰值 3，失败、拒绝、回滚均为 0，RSS 采样峰值 597.14 MiB，未到证书轮换时间。后续继续数据库实例指标与慢 SQL 关联，实测 PostgreSQL、MySQL 探针模板读取。
+
+### 4.39 慢 SQL 调用与数据库实例指标
+
+- 设计、代码与本机验证完成。Java `AgentConfig.java` 和 `Tracer.java` 增加可选 JDBC 地址到实例别名的映射，并补充 Connector/J 预编译模板读取。Rust `slow_sql.rs`、`otlp.rs` 支持受限的 `mini_apm.db.instance`；`index.html` 的调用列表和详情复用原指标页，按该次调用打开前后各 5 分钟。未改表结构或增加运行依赖。同步中英文 README、主工程和部署文档、设计、接入与商业路线图。
+- 主工程 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh`、`java -cp "agent-core/target/agent-core.jar:bridge/target/bridge.jar:dist/agent/lib/asm-9.7.1.jar" mini.apm.agent.selftest.SelfTest` 通过。Rust 使用本地 DuckDB 2.0.1 动态库，执行 `cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`、`cargo test --release --locked --offline`（26 项）和 `cargo build --release --locked --offline` 通过。
+- 新增 `scripts/fixtures/DatabaseClient.java` 和 `scripts/check-database-links.py`。在本地 OTLP Python 环境执行 `python scripts/check-database-links.py --binary collector-rust/target/release/mini-apm-collector --contrib <本机 otelcol-contrib> --pg-jar <42.7.13> --mysql-jar <9.6.0> --output <新目录>`。真实 Spring HTTP 请求、PostgreSQL 16、MySQL 8.4、Contrib 0.138.0、双租户 HTTPS。5 条请求对应 39 个 JDBC Span、4 个指纹，同一 PostgreSQL 模板 32 次，订单库与归档库独立映射，未配置与映射冲突均无目标。逐条核对父子关系、匿名化结果和租户隔离。最终结果在本地 `logs/sql-link.9rr7rm/db3/result.json`，已停止临时容器及进程。
+- 首轮临时 PostgreSQL 未启用 TLS，等待指标超时。只在回环测试副本关闭数据库端 TLS。第二轮首个采样只有库大小，延长采样后确认第二个采样起有连接数。最终脚本要求各目标至少 4 个时间点，验证 PostgreSQL 连接数、库大小与 MySQL 线程、缓冲池用量和上限。部署模板保持不变。
+- 运行 `python scripts/check-slow-sql.py --binary <release> --output <新目录>`，含真实 SQLite、模拟 JDBC 重放、OTLP 显式别名及非法值、P95、过滤与租户测试。临时脚本 `python3 <临时目录>/chain.py chain accept` 在演示端口空闲后验证 Node 和 Python 经两层 Java 各 8 Span、父子归属、隔离、指标、慢请求与 500。首轮 `scripts/check-otlp.py` 在 415 后复用连接出现 BrokenPipe；将后续畸形协议用例改用新连接，原状态断言保留。两次复验通过，末次真实 500 的 Trace ID `f9692f968a0e86102124a3c1d3cbfd18`、Span ID `f164bd46a8fd9cb4`，状态码、RuntimeError 堆栈、请求日志、脱敏 ERROR 均匹配。
+- Chrome 桌面 1440/1280 和手机 390 px 中英文实测调用分页、阈值和错误过滤、同指纹不同目标、详情跳转、指标曲线、空目标、503 重试与后退。首轮移动端长标签与指纹重叠，改短标签并允许换行，复测通过。Java Collector 共用页面另测桌面与手机告警操作通过。
+- `python3 <临时目录>/measure.py bench chain` 及两次新副本复测。临时库增加 30 万条含实例别名的模拟 JDBC Span、1 万指纹、31 个目标。DuckDB 128 MiB、2 线程、1 个查询连接、8 并发，每轮 12 次总览和 36 次调用明细，核对每页目标。3 轮共 144 次零错误，P95 分别为 202.64、203.80、203.73 ms，Collector RSS 采样峰值 122.55 MiB。仅为本机短时读测试。
+- 未部署到 7072 或更换长测快照。22:39 双租户长测已运行约 145 分钟，队列当前均为 0，各自峰值 3，失败、拒绝、回滚均为 0，RSS 峰值 597.14 MiB，未到轮换时间。当前仅支持明确的单主机逻辑地址，动态切库、代理物理节点与执行计划未验证。下一步可从数据库实例反查该时间窗的应用 SQL。
+
+### 4.40 从数据库实例反查 SQL 与百万条查询验收
+
+- 设计、代码、构建与本机验收完成。Rust `main.rs`、`slow_sql.rs` 新增查询权限下的 `/api/sql/groups`，调用明细支持成对指定数据库引擎及实例。先按目标缩小范围再排名，按未舍入 P95、次数、服务、指纹翻页。共享 `index.html` 新增按需加载的「关联 SQL」，支持固定时间窗、按应用服务查询、调用与排名翻页、精确 Span、返回恢复、503 有限重试。新增测试脚本及夹具，更新接入、部署、设计、商业路线和中英文 README。无新增生产依赖、存储结构或默认参数变更。
+- 主工程执行 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh` 和 `java -cp "agent-core/target/agent-core.jar:bridge/target/bridge.jar:dist/agent/lib/asm-9.7.1.jar" mini.apm.agent.selftest.SelfTest`，通过。Rust 使用本地 DuckDB 2.0.1，执行 `cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`、`cargo test --release --locked --offline`（27 项）和 `cargo build --release --locked --offline`，通过。新增单测覆盖不同引擎同别名、相近别名、舍入后相同 P95、完全相同 P95 和错误筛选。
+- 主工程用 OTLP 测试环境运行 `python scripts/check-database-links.py --binary <release> --contrib <本机 Contrib> --pg-jar <42.7.13> --mysql-jar <9.6.0> --output <新目录>` 两轮，真实 PostgreSQL 16、MySQL 8.4 和三套指标接收器，39 个 JDBC Span。相同模板的订单库 26 次、归档库 2 次分别命中各自的调用和样本。复核租户隔离、上报角色禁止查询、时间窗、服务名、缺参拒绝与无映射排除，临时实例审计有查询 200、400、403。另运行 `scripts/check-slow-sql.py` 验证 OTLP 目标与模拟 JDBC 隔离，`scripts/check-otlp.py` 验证真实 500 的状态、RuntimeError 堆栈、请求日志、脱敏 ERROR 与双租户隔离。Trace ID `2ce0934a5ee396f4d708e6fc7527d5d3`。
+- Chrome 本机临时 Rust 和 Java 实例，数据库验证使用真实采样库副本，另加 15 个模拟指纹触发第二页。1440/1280 和 390 px 中英文检查排名 12+5、调用 25+1、服务和最短耗时、空态、最慢样本、详情后退、跨实例、迟到的指标刷新、503 有无重试提示及收起取消重试。原总览、正向指标跳转和 Java 告警兼容复测通过。
+- 本机 `python3 <临时目录>/scope.py baseline chain` 等命令，30 万条模拟 JDBC、31 个目标、1 万指纹、128 MiB、2 线程、1 个读连接、8 并发、每轮 12 次排名和 36 次明细。重复解析标签版本 P95 201.18 ms，目标预筛及合并提取后三轮 P95 135.25、138.35、150.98 ms，最高采样 RSS 98.75 MiB，144 次无错误。
+- 百万条、16 并发初测发现单租户 8 个槽位、2 个读连接时 26/48 次被拒绝，另轮模拟客户端一次重试仍失败 1 次。单租户 16 槽位、2 个读连接 48/48 通过，P95 568.58 ms。为复测新增 `scripts/fixtures/DatabaseSqlSeed.java`、`scripts/benchmark-database-sql.py`。执行 `python scripts/benchmark-database-sql.py --binary collector-rust/target/release/mini-apm-collector --output <新目录>`，4 库轮流排名。结果在本机 `logs/sql-reverse.KbEn2n/replay/result.json`。8 槽位无重试 27/48 被拒绝；8 槽位允许一次重试，7 次重试，48/48 成功，成功 P95 1519.27 ms；16 槽位 48/48 成功，无重试，P95 670.30 ms，RSS 峰值 164.83 MiB。重试不能保证满载成功。此为合成数据短时只读测试，不代表持续混合读写能力。
+- 22:51 未替换 7072 与长测快照。原本机 CA 长测运行约 158 分钟，双租户队列峰值分别为 3，拒绝、失败与回滚为零，RSS 采样峰值 611.42 MiB，尚未到轮换时间。反查要求上报明确实例别名，未验证 Quack 或动态切库。下一步补应用连接池等待与数据库异常告警。
+
+### 4.41 可选 HikariCP 监控、超时告警与请求定位
+
+- 设计、代码、构建及本机端到端验收完成。Java `AgentConfig`、`Pointcuts`、`Weaver`、`AgentBridge`、`HikariPools`、`MetricsCollector`、`Tracer` 和 `Span` 增加按需采集，默认关闭。复用现有指标和 Span，不增加生产依赖或存储表。Rust `main.rs`、`pools.rs`、`alerts.rs` 增加按结束时间查获取记录、按服务和实例区分告警。共享 `index.html` 增加中英文池选择、曲线、超时过滤、游标分页及告警到 Span 的定位。更新接入、设计、路线图和三个 README。
+- 主工程执行 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh`、`java -cp "agent-core/target/agent-core.jar:bridge/target/bridge.jar:dist/agent/lib/asm-9.7.1.jar" mini.apm.agent.selftest.SelfTest` 通过。Rust 本机 DuckDB 2.0.1，`cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`、`cargo test --release --locked --offline`（28 项）、`cargo build --release --locked --offline` 通过。单测覆盖同名实例跨服务、无样本不恢复。
+- 复用 `scripts/check-database-links.py` 的 Java 夹具准备方法，新增 `scripts/fixtures/PoolClient.java` 和 `scripts/check-hikari.py`。首轮脚本将告警状态错当成预期 HTTP 状态，修正参数后通过。用 OTLP 测试环境执行 `python scripts/check-hikari.py --binary collector-rust/target/release/mini-apm-collector --output <新目录> --recovery` 及独立 `--disabled`。双租户 HTTPS，HikariCP 5.1.0 + H2，orders 6 次获取、1 次超时，等待线程峰值 1。真实 500 等待 1208.393 ms，Trace `47bc2b04371c39cf6d6c0c96ff5e3edc`、Span `46f6d8aca983f87b` 有 SQLTransientConnectionException 栈且没有异常消息。另一次等待 352.891 ms 后返回 200，SQL 节点与获取节点同级。告警确认后不重复，一分钟窗口后恢复。stock 初始 2 次，16 线程额外 32000 次获取全部计入、无失败。跨租户不可见，等待接口审计 7 条 200、5 条 400、1 条 403。默认关闭仍有 JDBC 和 JVM 数据。
+- 在独立端口执行 `python3 <临时目录>/capacity.py capacity2`，96 MiB Java 堆、18 个真实池，最多 16 个被跟踪，重名和非法名使用别名，关闭两个后另两个池补入。执行 `python3 <临时目录>/chain.py chain2`，Node 和 Python 经两级 Java 分别得到 8 个 Span（`826472d159312d5eb76bb2301a6bac2d`、`7115d5b0c6904d1ea041b924e635d6fa`），HTTP 出口与下游关系、JDBC、隔离、进程、指标、慢请求及 500 通过。按 4.40 的命令回归 `check-database-links.py` 的 PostgreSQL 16、MySQL 8.4 及 `check-otlp.py`。独立 OTLP 500 的堆栈、请求日志和脱敏 ERROR 对齐，Trace `806c6df20ca45fe47a341e6b7d10291c`。
+- Chrome 执行临时 `browser.py acceptance stress`、`page-test.py pages live`、`java-pool.py legacy`，覆盖 1440、1280 与 390 px 中英文。真实库副本验证告警窗口、切池、空态、503 重试、超时过滤、曲线、精确节点与返回、规则创建。另在副本补 26 条模拟记录验证 25+3 翻页和回退。Java 收集端模拟指标显示成功，隐藏 Rust 专有操作，原 SQL、链路和告警创建可用。
+- 本机微基准 `python3 <临时目录>/checkout.py bench4` 和 `python3 <临时目录>/checkout-sql.py sqlbench`，16 线程、16 连接、96 MiB 堆，两组均挂探针，按关、开、开、关各启动独立 JVM，每进程预热 2 轮再测 3 轮。单锁版纯借还吞吐初测下降约 37%，改为 32 个固定计数槽、跳过参数装箱后仍有显著开销，故改为显式开启。最终每轮 80 万次纯借还，关/开吞吐中位数 1116.5/581.8 万次每秒，获取 P95 中位数 0.500/1.417 微秒，Java RSS 峰值 156.2/163.9 MiB。每轮 25.6 万次含 H2 `SELECT 1`，关/开吞吐 223.0/215.8 万次每秒，获取至查询结束 P95 中位数 7.00/5.10 微秒，RSS 峰值 151.0/157.7 MiB。各轮波动较大，不能推断尾延迟改善或生产开销。结果和截图在本机 `logs/hikari.oGyinv/` 下的 `bench4`、`sqlbench`、`stress`、`acceptance`。
+- 未更新 7072 或原 24 小时长测快照。23:11 长测约 178 分钟，双租户队列峰值各 3，写失败、拒绝和回滚均为 0，RSS 采样峰值 638.58 MiB，未到轮换时间。未验证其他池实现、Quack、长时间堆占用与真实生产负载。下一步补数据库服务端异常告警和连接池长期运行开销验收。
+
+### 4.42 PostgreSQL 和 MySQL 服务端峰值告警
+
+- 设计、代码、构建、本机端到端验收完成。Rust 新增 `database_alerts.rs`，修改 `main.rs`、`alerts.rs`。支持目标库 PostgreSQL 连接数、MySQL 已连接线程与运行线程三种独立规则，按实例和时间窗批量判断，不新增依赖、采集项、表或常驻任务。共享 `index.html` 增加中英文摘要、峰值时刻、规则新建与编辑、事件回查，单独绘制 MySQL created 序列。更新设计、路线图、部署与生产接入说明、中英文 README 和主工程 README。
+- 主工程 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh`、`java -cp "agent-core/target/agent-core.jar:bridge/target/bridge.jar:dist/agent/lib/asm-9.7.1.jar" mini.apm.agent.selftest.SelfTest` 通过。Rust 本机 DuckDB 2.0.1，`cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`、`cargo test --release --locked --offline`（29 项）、`cargo build --release --locked --offline` 通过。单测覆盖同名跨引擎、同目标多窗口、边界、未来、过期、无效和歧义采样。
+- 扩展 `scripts/check-database-links.py` 和 `scripts/fixtures/DatabaseClient.java`。主工程 OTLP Python 环境运行 `python scripts/check-database-links.py --alerts --binary collector-rust/target/release/mini-apm-collector --contrib <本机 Contrib 0.138.0> --pg-jar <42.7.13> --mysql-jar <9.6.0> --output <新目录>`。双租户 HTTPS，真实 PostgreSQL 16 和 MySQL 8.4，各 4 个并发等待请求。首轮脚本通过后外层 zsh 对只读变量 status 赋值导致退出码 1，改用 rc 后再跑两轮均退出 0。最终三项峰值分别为 5、5、6，各与原始采样一致，未触发另一库和另一租户，确认后无重复，约 60.5 秒后均恢复。审计中无效规则 7 条 400、查询角色管理 1 条 403。测试容器已退出。另执行 `python scripts/check-hikari.py --binary <release> --output <新目录>`，32,000 次借用、500、告警及租户隔离通过。
+- 本机 Chrome `python3 <临时目录>/browser.py acceptance final`，使用关闭后的真实样本库副本，分别在中英文 1440/1280、390 px 验证事件原始窗口、峰值、图例、键盘、规则精确回填、创建、筛选、503 手动重试、SQL 调用 25+1 翻页、详情及后退。初次导航等待 load 超过 5.5 秒，改等 DOMContentLoaded 并保留控件断言，完整复验通过。另跑 `java-pool.py legacy` 和 `pool-browser.py pool-ui pool`，Java 原有规则与 Rust HikariCP 页面通过。
+- 合成数据短测 `python3 <临时目录>/bench.py before first 100` 和 `python3 <临时目录>/bench.py after first 100`，在独立副本使用 100 个 MySQL 实例，各 2,500 次采样，每个时间点 4 类线程，共 100 万点。100 条 connected 规则，24 小时查询窗口，阈值 27，读数为采样序号取模 30，DuckDB 128 MiB、2 线程、1 读连接。先对全部匹配实例分组的版本 7 次评估中位数 250.25 ms，采样 RSS 峰值 217.27 MiB。改为按去重后的实例与种类预筛，按目标编号与时间聚合，结果 54.31 ms、108.20 MiB。两版首次均触发 100 条，之后 6 次均无重复。数据和截图在 `mini-apm/logs/db-alerts.DOQV69/` 下的 `before`、`after`、`optimized`、`acceptance`，不代表生产持续混合负载表现。
+- 未部署到 7072，未更换双租户证书轮换长测快照。23:42 原长测进程运行约 208 分钟，各流响应均为 200，上报 P95 上界 74 ms，查询 P95 上界至多 34 ms，队列峰值各 3，写失败、拒绝及回滚均为 0，RSS 峰值 638.58 MiB，未到轮换时间。当前 PostgreSQL 仅对配置的数据库计数，采样间隔内的峰值可能漏采，未验证 Quack。下一步补高并发下的写入排队与规则评估互相影响测试，以及探针长时间内存验收。
+
+### 4.43 告警与遥测写入隔离
+
+2026-12-13，设计、代码、构建、内嵌模式本机端到端验证完成。未替换 7072 或正在长测的版本。
+
+- Rust 新增 `collector-rust/src/alert_queue.rs`，修改 `writer.rs`、`main.rs`。每租户复用同一个 DuckDB 实例，独立串行执行评估、规则、确认与静默操作，默认最多等候 8 项。设 `MINI_ALERT_QUEUE_CAPACITY=0` 或选用 Quack 时共用原写队列。状态新增 `telemetryTiming`、`telemetryBatches`、`alertExecution`。共享 `index.html` 在「系统与存储」展示队列耗时和压力，不增加请求、表或依赖。同步设计、生产说明和主工程 README。
+- 主工程 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh`、`java -cp "agent-core/target/agent-core.jar:bridge/target/bridge.jar:dist/agent/lib/asm-9.7.1.jar" mini.apm.agent.selftest.SelfTest` 通过。Rust 使用 DuckDB 2.0.1，`cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`、`cargo test --release --locked --offline`（31 项）、`cargo build --release --locked --offline` 通过。覆盖评估快照期间提交遥测、队列满、取消、排队超时、派发后断开、事务回滚与连接复用。
+- 新增 `scripts/fixtures/AlertLoadSeed.java` 和 `scripts/benchmark-alert-writes.py`。按[并发压测命令](production-ingest.md#告警与写入并发压测)在独立回环端口测试。每轮 100 万合成指标、100 条规则、40 次人工评估，16 写、2 查，共 10,000 条链路、80,000 个 Span，100 个告警事件，无重复，常规负载写失败、拒绝、回滚与结束积压均为 0。最终 release 两种配置的单轮数据如下。
+
+| 配置 | 链路/秒 | 写 P95 / P99 ms | 查 P95 ms | 写队列峰值 | 采样 RSS 峰值 MiB |
+|---|---:|---:|---:|---:|---:|
+| 共用 | 528.19 | 74.44 / 93.76 | 9.73 | 17 | 262.78 |
+| 独立 | 576.34 | 35.24 / 52.21 | 13.18 | 16 | 280.34 |
+
+- 本机目录 `mini-apm/logs/writes.mVqsMV/`。含开发中不同构建的四组短测，共用（before、paired1、paired4、shared-final）与独立（after、paired2、paired3、isolated-final）的写 P95 中位数分别约 77.70 和 36.16 ms。paired2 的独立队列写 P95 为 116.45 ms，高于配对的 89.12 ms。查询 P95 中位数由约 12.70 升至 15.54 ms。队列隔离仍受共享资源影响，不能据此推断生产容量。最初仅关闭人工评估仍触发定时规则，已在 `--evaluations 0` 时禁用夹具规则，复测事件为 0。最终 `--saturate`（burst-final）用 1 个等待席位，32 次并发评估有 2 次成功、30 次 503 且带 `Retry-After: 1`，同时重发的 16 条链路均成功且未重复，两个队列排空。另以 `--shared --requests 1000 --evaluations 4` 验证脚本模式检查。
+- OTLP Python 环境运行 `scripts/check-missing-metrics.py --binary <release> --contrib <本机 Contrib> --output <新目录>` 和 `scripts/check-database-links.py --alerts --binary <release> --contrib <本机 Contrib> --pg-jar <42.7.13> --mysql-jar <9.6.0> --output <新目录>`。双租户 HTTPS 下停止主机采集约 87 秒后自动触发，抑制、确认、恢复、隔离通过。真实 PostgreSQL、MySQL 三项峰值分别为 5、5、6，告警恢复、去重、隔离均通过。
+- `python3 scripts/benchmark-quack.py --backend embedded --collector-bin collector-rust/target/release/mini-apm-collector --requests 1000 --workers 16` 验证强制重启、冲突回滚及重试去重，加入 1,200 Span 大请求后共 1,002 条链路、9,208 个 Span。两次运行 `java -cp 'collector/target/collector.jar:collector/target/lib/*' mini.apm.collector.storage.JsonlMigrator "$PWD/data" <新库路径>`，首次导入进程 46、链路 105、指标 18,547、事件 46，失败 0。第二次全部跳过，`shasum -a 256 -c` 四个原文件均通过。
+- 真实 Chrome 执行临时脚本 `python3 system.py ui-final`、`python3 browser.py compat-final sample`、`python3 java-pool.py jcompat`。中英文 1440/1280 和 390 px 验证独立与共用模式显示、无样本、503 保留与重试、告警筛选、SQL 25+1 翻页、详情和后退。Java 旧接口隐藏新面板。首次耗时断言沿用了早先的状态，改为核对页面当次响应后通过。首次兼容性脚本完成断言后关闭 Chrome 卡住，停止该测试驱动后独立重跑退出 0。
+- 00:08 原双租户长测运行约 234 分钟，各流响应均为 200，上报和查询 P95 上界分别为 78、36 ms。队列峰值各 3，写失败、拒绝及回滚均为 0，RSS 峰值 638.58 MiB。尚未到中途换证时间。缺少本机 Quack 扩展，本轮未测远程模式。下一步在多租户持续负载下评估每租户额外连接和应用探针的内存峰值。
+
+### 4.44 Java 探针内存保护和链路合批
+
+2026-12-13。设计、代码、离线构建完成，Java 与 Rust 内嵌模式通过本机功能验收。M5 的业务开销目标仍在验收。所有测试用独立进程、临时令牌和新目录，结果位于 `mini-apm/logs/probe.Jpq7wZ/`。
+
+- Java 新增 `ExportBuffer.java`，修改 `AgentConfig.java`、`Exporter.java`、`MetricsCollector.java`、`trace/Tracer.java`、`util/Reflect.java` 和 `scripts/build.sh`。条数与字节共同限制待发、已取出和重试中的报文。按堆规划上限，为错误和慢请求预留 1/8，重试复用 gzip，停机最多等导出线程 1500 ms。增加导出指标，移除业务线程的队列丢弃日志，HTTP 出口读取状态后释放连接引用。反射缓存按 Class 隔离。Rust `main.rs` 和 `writer.rs` 增加内嵌模式链路批量协商、校验和入队，复用现有事务与去重逻辑。无新增依赖或表。同步主工程 README、设计和[部署验收说明](production-ingest.md#java-探针内存与断连验收)。
+- 主工程 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh`、`java -cp "agent-core/target/agent-core.jar:bridge/target/bridge.jar:dist/agent/lib/asm-9.7.1.jar" mini.apm.agent.selftest.SelfTest` 通过。Rust 使用 DuckDB 2.0.1，`cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`、`cargo test --release --locked --offline`（31 项）、`cargo build --release --locked --offline` 通过。首次格式检查失败，格式化修改文件后重跑通过。
+- `javac --release 17 -cp agent-core/target/agent-core.jar -d "$work" scripts/fixtures/{ExportBufferCheck,ExportBatchCheck,ReflectReloadCheck}.java` 后以 `java -Xmx128m -ea -cp "${work}:agent-core/target/agent-core.jar" <类名>` 运行 `mini.apm.agent.ExportBufferCheck`、`mini.apm.agent.ExportBatchCheck` 和 `ReflectReloadCheck`。首轮 zsh 类路径插值失败，改为显式花括号。初版队列将超大中文报文误计为容量不足，改为编码前按 UTF-8 精确预留。并发、上下限、重试体一致、413 回退通过。64 次同名类重载从只正确读取 1 个、GC 后仍保留 1 个加载器改善到全部正确、保留 0 个。
+- `python3 scripts/check-agent-buffer.py --output <新目录>`，分别用旧构建加 `--agent <旧版> --baseline`、新版默认接收端、新版加 `--batch`。JDK 21、G1、128 MiB 堆、16 并发各发 1 万次真实 Spring Boot 请求，接收端连续 30 秒返回 503。业务请求均成功，表中丢弃数覆盖所有遥测。RSS 每 200 ms 采样，保留堆在故障末期执行 `jcmd GC.run` 后读取。
+
+| 目录 | 模式 | 业务 P95 ms | RSS 峰值 MiB | 保留堆 MiB | 容量 / 投递失败丢弃 |
+|---|---|---:|---:|---:|---:|
+| before | 旧探针 | 4.24 | 264.00 | 52.84 | 旧接口无分类 |
+| old2 | 旧探针复测 | 4.01 | 244.70 | 52.91 | 旧接口无分类 |
+| legacy | 新探针，逐条 | 5.11 | 238.02 | 19.91 | 9192 / 25 |
+| outage-batch | 新探针，协商合批 | 3.66 | 208.11 | 19.96 | 9193 / 25 |
+
+- 新版两种模式在普通额度饱和后访问不存在的库存 ID，均收到真实 500。恢复后分别在 0.93、0.63 秒内核对堆栈、队列归零和后续 JDBC 链路。第二次让接收端 6 秒不响应，进程分别在 1.89、1.97 秒内退出，日志各有 41 条未确认。限制积压会损失遥测，持续故障或错误风暴仍可能丢弃异常。预算不覆盖业务 JVM 全部内存。
+- `python3 scripts/check-trace-batch.py --binary collector-rust/target/release/mini-apm-collector --output <新目录>` 通过。首轮错误版本在读取请求体前返回，复用 HTTP 连接时报 BrokenPipe。改为读完有界请求体再拒绝，双租户 HTTPS 复测通过。查询角色写入 403，伪造租户字段无效，非法批次无部分提交。最大 64 条重发去重、SQL 归一化、冲突 503 整批回滚、恢复后共 67 条链路和 536 个 Span。
+- 临时 `python3 e2e.py cross` 连接独立 HTTPS Collector。首次复验遇 8082 被对照测试占用，等待前一测试结束并修正端口预检查后通过。Node 和 Python 到订单、库存的两条链路各 8 个 Span，校验 JDBC 归属、出口父子和时间顺序。M1 隔离、四个进程、JVM 和导出指标、慢请求正常。真实 500 的 Trace ID 为 `5f89e544d3373f24cbb90a1a533de52f`、Span ID 为 `a97d620dd23d089a`。调用 `ship-tomcat-access.py`、`ship-application-errors.py` 导入请求日志和应用 ERROR，按两种 ID 与状态码、异常堆栈匹配，另一租户无数据。
+- `python3 scripts/benchmark-tenants.py --binary collector-rust/target/release/mini-apm-collector --seconds 120 --output <新目录>` 在增加链路合批前运行。双租户 HTTPS、16 写 4 查，25,472 条链路，6,370 条请求日志和 6,370 条应用错误，2,077 次查询和 24 次评估。计时段无错误，链路和查询 P95 分别为 107.80 和 85.42 ms，RSS 峰值 468.84 MiB。两个写队列峰值各 8，结束时无积压、失败、拒绝或回滚。此轮含其他本机测试活动。
+- 新增 `scripts/LoadGen.java` 和 `scripts/check-agent-overhead.py`。临时对照脚本 `stable.py stable`、`single.py single` 及主工程 `python3 scripts/check-agent-overhead.py --output <新目录>` 同机测试。一个无探针 demo-order 和一个挂探针的 demo-order 轮流访问同一无探针 demo-stock。业务进程 G1、128 MiB 堆、4 个活动处理器、`-Dhttp.maxConnections=32`。Rust 内嵌模式 256 MiB、2 线程、合批等待 0 ms。普通请求采样率 10%，慢阈值 800 ms。两组各预热 15,000 次，再按无、有、有、无交替三轮。每段预热 5,000，正式 10,000，16 并发。P99 取六段中位数，排空时间从压测段结束计到收到更新的空队列指标，含 1 秒采样和 600 ms 轮询，不能等同于最后一条写入的延迟。
+
+| 目录 | 发送方式 | 普通采样 / 200 | 无探针 P99 ms | 有探针 P99 ms | 增幅 | 观察到排空的中位数 |
+|---|---|---:|---:|---:|---:|---:|
+| single | 同一构建，batch.size=1 | 19 | 1.7235 | 2.0685 | 20.02% | 16.505 s |
+| stable | 默认合批 | 17 | 4.389 | 4.947 | 12.71% | 1.22 s |
+| overhead | 默认合批，正式脚本 | 17 | 3.3355 | 4.224 | 26.64% | 1.23 s |
+
+- 三组均保留 5 次错误和 3 次慢请求，正常负载导出丢弃计数为 0。overhead 中累计成功合批 10,404 条，GC 后无探针 16,693 KiB、有探针 17,200 KiB。**业务 P99 增幅仍超过 10%，M5 未通过。** 早期短测受预热影响明显，逐条版本曾在等待排空时超时，停机剩余 692 条未确认，延长观察并记录排空耗时后完成。批量初跑与编译重叠时 P99 增幅 52.07%。另一次对照组连接演示库存时出现 BindException 并返回 500，已将两组演示 JVM 的空闲 HTTP 连接数上限统一为 32 后重跑，未修改系统设置。不同轮次的无探针延迟波动大，不能用跨轮绝对 P99 推断合批的开销。
+- 00:48 原双租户 24 小时长测仍在运行，已约 274 分钟，各流响应均为 200，上报和查询 P95 上界分别为 84、40 ms。两租户队列峰值各 3，无写失败、拒绝、回滚，RSS 峰值 638.58 MiB。尚未到换证时间。未替换 7072，未实测 Quack。本轮未限制采集中的整个 Span 树，也未变更 Node、Python 缓冲策略。下一步对应用热点分段采样和定位 P99 抖动，验证单请求极多 JDBC 调用时的内存边界。
+
+### 4.45 Java 单请求采集上限与对象分配
+
+2026-12-13。设计、代码、离线构建和本机端到端回归完成，M5 业务 P99 仍未通过。使用独立进程，结果在 `mini-apm/logs/spans.EA48Uj/`。未替换 7072，未改收集端、数据表、界面或 Node/Python 探针。
+
+- `AgentConfig.java`、`scripts/build.sh` 新增 `trace.max.spans`。默认每个 Java 请求最多 256 个节点，含根，范围 1–1024。`trace/Tracer.java`、`trace/Span.java` 先判断节点额度，再读取 SQL 或创建 HTTP 出口。按进入顺序写出节点，标签改为紧凑键值数组。HTTP 方法与 URL 限长。`Exporter.java`、`ExportBuffer.java`、`util/Json.java` 复用单条预算及 UTF-8 计数，超限保留根和完整节点前缀。`MetricsCollector.java` 增加截断链路和省略节点的累计计数。`util/Ids.java` 固定宽度写出 ID，`util/Reflect.java` 按参数数量复用缓存键和空参数数组。同步设计、主工程 README 和[验收说明](production-ingest.md#验证单请求节点上限)。
+- 主工程按 4.44 的 Maven 离线构建命令、SelfTest、ExportBufferCheck、ExportBatchCheck、ReflectReloadCheck 重跑通过，64 个类加载器均可释放。`git diff --check` 通过。
+- 临时 `bash "$w/record" before`、`bash "$w/record" after` 给 check-agent-overhead 的挂探针订单进程开启 JFR，`jfr print --events jdk.ObjectAllocationSample,jdk.ExecutionSample --stack-depth 28` 后按 HTTP 工作线程和首个探针栈帧汇总。4.44 构建与本轮第一版（调整反射前）的分配样本权重合计分别约 552.4、135.7 MiB，ID 相关分别约 232.2、16.1 MiB。样本权重有误差，不代表进程峰值或存活堆，录制轮不作 P99 验收。
+- 新增 `scripts/fixtures/TraceAllocationCheck.java`，按验收说明用 `javac --release 17` 编译，`java -Xmx64m` 分别加载旧包加 `--baseline`、当前包。直接调用 Tracer，采样率为 0，预热后按 5 万次单 SQL 和 50 次万 SQL 请求读取 ThreadMXBean。平均分配分别从 3372 降到 856 字节、从 9904105 降到 51560 字节。后者只记录 255 个 JDBC 节点，旧版为 10000 个。关闭采样的模拟结果仅反映调用线程分配，不能代替真实 HTTP。
+- 新增 `scripts/check-span-limit.py`、`scripts/fixtures/SpanLimitClient.java`。用已有 OTLP 虚拟环境运行 `python scripts/check-span-limit.py --binary collector-rust/target/release/mini-apm-collector --output <新目录>`，分别省略参数或加 `--limit 32`、`--limit 0`、`--limit 5000`。96 MiB 堆、单 Tomcat 线程、真实 H2。首次误以为 SQL 注释会原样返回，改为验证入库后去除注释及按字节截断。最终 default3、small2、root2、upper2 通过。实际执行一万次查询后 500，状态与堆栈含完成数，保留节点 256、32、1、1024，省略 9745、9969、10000、8977。含中文和表情符号的 SQL 在 128 KiB 队列配置下保留 146 个节点，省略 110 个。恰到上限、超一条、后续请求、父 ID、累计计数和无导出丢弃均已验证。测试环境 urllib3 提示 LibreSSL 版本警告，本机 HTTPS 查询通过。
+- 临时 `python3 "$w/e2e.py" cross2` 校验 M1、四服务进程、JVM 指标、慢请求与租户隔离。Node、Python 各经 Java 订单和库存服务产生 8 个节点，JDBC 归属、EXIT 父子与时序正确。真实 500 的 Trace ID `9a7c65787831ee110a0721781203ea63`、Span ID `58a50bb1016f00f6`，堆栈、请求日志、应用 ERROR 均匹配。`python scripts/check-hikari.py --binary <同上> --output <新目录>` 默认和 `--disabled` 均通过，含 16 线程 32000 次获取和超时 500。
+- `python3 scripts/check-agent-buffer.py --batch --output <新目录>` 初版与连接池压测重叠，业务 P95 23.77 ms。最终构建独立复测 outage2，16 并发一万次请求，连续 503 约 30.39 秒，业务 P95 4.39 ms，RSS 峰值 199.91 MiB，GC 后堆 20.05 MiB。队列最高 3671891 / 4194304 字节，容量丢弃 9196，投递失败 25，超大 0。恢复后 0.94 秒观察到 500 堆栈及队列归零，接收端卡住时 1.90 秒退出。
+- `python3 scripts/check-agent-overhead.py --output <新目录>` 使用 4.44 相同参数，每种模式六段各一万次，16 并发，取各段分位数的中位数。四轮均保留 5 次错误和 3 次慢请求，导出丢弃为零，最长 1.24 秒观察到排空。
+
+| 目录 | 版本 | 普通采样 / 200 | 无 / 有探针 P95 ms | 无 / 有探针 P99 ms | P99 增幅 |
+|---|---|---:|---:|---:|---:|
+| run1 | 调整反射前 | 17 | 1.2935 / 1.6755 | 3.7175 / 3.892 | 4.69% |
+| run2 | 调整反射前 | 21 | 1.815 / 2.2035 | 4.017 / 6.8345 | 70.14% |
+| run3 | 最终构建 | 16 | 1.6665 / 2.3555 | 5.3675 / 6.7025 | 24.87% |
+| run4 | 最终构建 | 26 | 1.8995 / 2.3435 | 4.9945 / 7.786 | 55.89% |
+
+- P99 增幅未稳定低于 10%。后续在隔离负载下分段记录 GC 暂停、CPU、请求和发送时序，区分在途请求处理与同机收集端争用。节点数只限制单请求，截断可能丢失跨服务出口，不能保证高并发下 JVM 不发生 OOM。01:02 原双租户长测运行约 289 分钟，各流均为 200，写入和查询 P95 上界 88、43 ms，两队列峰值各 3，写失败、拒绝、回滚均为 0。尚未到换证时间，未实测 Quack。
+
+### 4.46 内嵌链路写入与轻量状态查询
+
+2026-12-13。本机设计、代码、离线构建、端到端和短测完成。M5 P99 未稳定通过，24 小时验收仍在进行。测试使用 `mini-apm/logs/writes.TWyorG/`。保留已有 7072 和所有历史文件，未部署生产或提交。
+
+- Rust `ingest.rs`、`writer.rs`、`main.rs` 在内嵌模式核实两张表主键，链路和节点直接追加。追加失败回滚后，用原有路径整批核对重传与冲突。单实例更新时间复用参数化 SQL。增加直接写入及回退批数，新增 `GET /api/system/status?light=true`，避免占用读连接和统计全库。未改表结构。Quack 保持原路径，本机原扩展目录已失效，未重新实测。
+- Java `AgentConfig.java`、`ExportBuffer.java`、`Exporter.java`、`scripts/build.sh` 增加可选合批等待。仅在协商成功后由导出线程等待，重要链路、指标、队列压力和关闭均会唤醒。默认 0 毫秒。扩展 `ExportBufferCheck.java`、`check-agent-overhead.py`、`check-trace-batch.py` 及 `benchmark-rotation-soak.py`，同步设计、主工程 README 和[部署验收说明](production-ingest.md#告警队列与写入耗时)。
+- 按 4.44 的 Maven 离线构建和 SelfTest 命令，重跑 ExportBufferCheck、ExportBatchCheck、ReflectReloadCheck，通过等待到期、提前唤醒、容量、关闭、重试降级和类卸载验证。Rust 在 `collector-rust` 使用本机 DuckDB 2.0.1，`cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`、`cargo test --release --locked --offline`（32 项）和 `cargo build --release --locked --offline` 通过。测试覆盖缺任一主键时退回原路径。下文 `$bin` 为 `collector-rust/target/release/mini-apm-collector`。
+- `python3 scripts/check-trace-batch.py --binary "$bin" --output <新目录>` 通过。两租户独立状态、轻量查询未登录 401、写入身份 403。64 条整批重传，已存在的根和新增根下的子节点冲突均整批回滚。2 次直接写入，4 次回退，其中 2 次最终拒绝。最终 67 条、536 个节点。
+- `python3 scripts/benchmark-quack.py --backend embedded --collector-bin <二进制> --requests 10000 --workers 16`。开始前保留旧二进制，与新版依次在回环地址测试，每条 8 个节点，并行轮询链路列表。紧接旧版的首轮新版测试遇到客户端端口分配错误 Errno 49，确认 TIME_WAIT 下降后用相同参数重跑。未调整系统网络参数。两版重启恢复、重复写入、不同内容冲突、1,200 节点大链路重发均通过。最终各 10,002 条链路、81,208 个节点。以下单次本机样本包含其他后台负载。
+
+| 结果 | 吞吐 条/秒 | 写入 P95 ms | 查询 P95 ms | Collector RSS 峰值 MiB |
+|---|---:|---:|---:|---:|
+| legacy.json | 523.89 | 42.60 | 15.18 | 226.08 |
+| new2.json | 879.04 | 20.19 | 9.48 | 147.73 |
+
+- `java -cp 'collector/target/collector.jar:collector/target/lib/*' mini.apm.collector.storage.JsonlMigrator "$PWD/data" <新库>` 连跑两次。首次导入进程 46、链路 105、指标 18,547、事件 46，失败 0。第二次全部跳过。`shasum -a 256 -c` 四个源文件不变。
+- `python3 scripts/check-agent-overhead.py --output <新目录>` 使用 4.45 相同负载。带 `--diagnostics` 时每段另计含预热、排空及状态查询的 CPU 时间。旧版 before、只改 Rust 的 after、再开启 20 ms 等待的 combined，挂探针的各段收集端 CPU 中位数为 755、405、310 ms，提交遥测批次中位数为 37.5、108、47。压测子进程退出后首次读取链路增量中位数为 591、1515、1460.5，排空后为 1468、1515、1480.5。三轮业务 P99 增幅为 -15.38%、-1.62%、203.21%，combined 期间旧长测发生超时。20 ms 等待未见稳定延迟收益，保留可选开关。去掉诊断后复测如下。
+
+| 目录 | 合批等待 ms | 普通采样 / 200 | 无 / 有探针 P99 ms | 增幅 |
+|---|---:|---:|---:|---:|
+| check1 | 20 | 27 | 4.994 / 7.776 | 55.71% |
+| check2 | 20 | 23 | 4.6555 / 5.7335 | 23.16% |
+| final1 | 0 | 20 | 6.165 / 5.311 | -13.85% |
+| final2 | 0 | 22 | 6.302 / 9.5605 | 51.71% |
+
+- 各轮 5 次异常和 3 次慢请求均保留，正常导出未丢弃。临时 `python3 e2e.py crossFinal` 在新版隔离 HTTPS 实例验证 Node 和 Python 各 8 个节点的跨语言父子、时间与 JDBC 归属，M1、四进程、指标、慢请求和租户隔离通过。500 的 Trace ID `fca15a4df521e8b07693136b8a1cd37d`、Span ID `7afe9affb608c562` 与堆栈、访问日志、应用 ERROR 匹配。`python3 scripts/check-agent-buffer.py --batch --output <新目录>` 故障 30.43 秒，1 万次请求业务 P95 11.39 ms，RSS 峰值 218.45 MiB，队列最高 3672486 / 4194304 字节。容量丢弃 9197、发送丢弃 25，恢复后 0.51 秒核对 500 与排空，停机 1.95 秒。该轮与 Rust 构建有重叠。
+- OTLP 虚拟环境运行 `scripts/benchmark-otlp-mixed.py --binary "$bin" --output <新目录> --otlp-port <空闲端口> --seconds 30`。16 并发共 61,504 个 Span、61,504 条日志、65,348 个指标点，6204.42 条记录/秒，P95 88.10 ms。两租户写队列峰值各 8，最终排空，计数一致，无失败、拒绝、回滚或重连，RSS 峰值 281.19 MiB。
+- 原 `rotation-redis.71vkDh` 长测进程已退出。最后进度 17964.29 秒，`supervisor.log` 记录轮询完整状态时 socket 读取超时，未到换证时间。不能据此断言超时由全库计数引起。在该次停止后的库副本（211,681 条链路，1,693,448 个节点）用临时 `status.py` 交替查询各 16 次，轻量和完整状态中位数分别为 0.939、41.7015 ms。长测改用轻量采样，仍以完整计数收尾。状态超时会单列并使监控验收失败，业务流和换证继续执行。
+- 首次短测使用系统 LibreSSL 校验证书失败，改用 `--openssl /opt/homebrew/opt/openssl@3/bin/openssl`。24 秒双租户测试在第 12 秒换证，各租户最终 290 条、2,320 个节点、两类日志各 74 条，均通过。用临时 `fault.py` 注入一次监控超时，18 秒测试完成换证，业务通过，监控失败，整体未判通过。
+- 01:18:31 用新版二进制快照在 61322 启动 `python3 scripts/benchmark-rotation-soak.py --seconds 86400 --rotate-after 43200 --rate-per-tenant 12 --sample-seconds 10`，另指定上述 OpenSSL、独立目录与 7072 双租户收尾脚本。北京时间 12 月 13 日 13:18:31 计划换证，14 日 01:18:31 计划结束。脚本和收集端 PID 35923、35943，进度在 `logs/writes.TWyorG/soak-24h/progress.json`。提前单独执行 `preflight/final-500.py`，现有 7072 两租户的真实 500 各自匹配状态、堆栈、请求日志、应用 ERROR 和审计，交叉读取链路 404 且日志为空。此项不代替全天结束后的复验。
+- 下一步核对换证窗口、全天计数和收尾回执。在独立压测机分离负载生成与收集端，继续定位业务 P99 波动。尚未验证生产证书或外部合规审计归档。
+
+### 4.47 Node.js 和 Python 探针内存保护与长连接
+
+2026-12-13。设计、代码、离线构建、端到端与本机断连测试完成。输出位于 `mini-apm/logs/poly.Z3nLyF/`。没有变动存储、界面和 7072 实例。
+
+- 修改 `node-agent/mininode.js`、`python-agent/mini_python/__init__.py`。按本地入口组装报文，同一上游 Trace ID 的多次入口各有自己的根。Python 成功解析请求头后读取父 ID，EOF 不创建入口。Node.js 保留 URL 和 options 组合的请求头。未完成的出口加标记。每个请求默认 256 个节点，裁剪标记与 Java 对齐。普通请求可选采样，慢请求和错误优先。Python 在 macOS 统一峰值 RSS 为 KiB。
+- 两探针均限制报文条数与 UTF-8 字节数，默认 8192 条、2 MiB，含在途与重试。Node.js 使用异步压缩和独立连接池，Python 后台线程负责注册和导出。每进程至多一个上报请求。增加合批协商、重试、413 回退、错误预留和导出指标。小内存配置与适用范围见[多语言验收](production-ingest.md#多语言探针队列与断连验收)。同步设计及主工程 README。
+- 新增 `scripts/check-polyglot-buffer.py` 和 `scripts/fixtures/ProbeClient.js`、`scripts/fixtures/probe_client.py`。旧版本快照用临时 `python3 before.py` 重放 3 个入口，Node.js 丢失自定义头、把 EXIT 当作本地根并合并了两次入口。Python 首次请求未继承父 ID，后续请求取到前一次的头，关闭时多报一次。新版在同一长连接上逐条核对入口和出口 ID、HTTP 状态以及下游实际收到的 traceparent，通过。
+- `node --check` 检查探针与夹具，`python3 -m py_compile` 检查探针、演示、夹具与验收脚本。按 4.44 重跑离线构建和 Java SelfTest 通过。`git diff --check` 通过。
+- `python3 scripts/check-polyglot-buffer.py --output <新目录>` 使用 Node.js 22.15.0 和 Python 3.9.6，先加 `--requests 400 --seconds 3` 快测，再按默认各 1 万次、16 并发，128 KiB 额度，普通入口 URL 带 2048 字符。模拟 503 持续至少 30 秒，故障结束前发真实 500，恢复后核对根状态、后续出口和队列归零。指标丢弃数是所有遥测报文之和，含故障期间生成的指标，不能直接等同请求丢失数。RSS 按约 100 ms 采样，含应用和运行时。以下是两个独立应用的本机数据，不用于比较语言优劣。
+
+| 探针 | 请求成功 | 业务 P95 ms | 进程 RSS 峰值 MiB | 导出字节峰值 | 容量 / 发送丢弃 | 恢复至确认排空 s |
+|---|---:|---:|---:|---:|---:|---:|
+| Node.js | 10000 | 2.590 | 61.86 | 114662 | 10030 / 25 | 0.34 |
+| Python | 10000 | 4.933 | 20.70 | 113677 | 9975 / 25 | 0.82 |
+
+- 调用链路数与字节两种裁剪测试各执行 100 次 HTTP 出口，两项合计省略 105 个节点。两端均通过重试压缩体一致、合批协商与 413 逐条回退、保留错误和注册卡住时正常启动退出验证。另加 `--unsampled`，采样率 0，30 个普通入口均未上报，慢和 500 各保留一次。
+- 临时 `python3 https.py actual` 连接独立双租户 HTTPS Rust 收集端，Python 演示 16 并发出现 ConnectionResetError。在无探针下用临时 `python3 listener.py` 独立复现（1,000 次新连接仅 158 次成功）。`python-agent/demo/app.py` 将监听队列从 5 调至 128，支持 HTTP/1.1，空闲超时 10 秒。仅影响演示应用。独立复测成功 1,000 次。
+- `python3 https.py actual2` 重跑。两探针各 16 并发 1,000 条带上游 ID 的请求，逐组比对 HTTPS API 增量与节点数，抽查首、中、末父节点。每组成功合批 999 条，峰值 414679 / 406898 字节，导出错误和丢弃均为 0，队列归零。Node、Python 经 Java 订单和库存的链路分别为 `226a95dbe48ef7190549b1a25fb5b551` 与 `9e2c2cbbcddb40c2b22a018a6a01432d`，各 8 个节点，JDBC 归属、EXIT 父子、时间顺序正确。M1、四进程、JVM 和探针指标、慢请求及租户隔离通过。Java 真实 500 的 Trace ID `84aa8d9b33dbd3cac845c8125e9b5c44`、Span ID `5fd1c7c64a44bf07` 与堆栈、请求日志、应用 ERROR 匹配。
+- 01:52 检查原长测 PID 35923、35943 均存活，运行 2055 秒，各租户 203 次状态采样无失败，业务流响应均 200，队列峰值各 2，无写入失败、拒绝或回滚。尚未到轮换时间。队列限额不能保证整个应用不会 OOM，退出时未确认的遥测可能丢失。尚未验证 Node fetch 或 ASGI。下一步继续定位 Java 业务 P99，核对长测与换证回执。
+
+### 4.48 Node.js Fetch 与 Python ASGI
+
+2026-12-13。设计、实现、构建、独立 HTTPS 收集端与并发回归通过。输出在 `mini-apm/logs/async.AhD7xW/`。未替换 7072，未变更存储、界面或长期压测实例。
+
+- `node-agent/mininode.js` 复用原 HTTP 出口的节点限额和结束逻辑，支持内置全局 Fetch。只复制请求头，保留调用方原始对象、流和取消信号。临时 `node check-request.js` 复测了 Request 作为第二参数、原型上的选项和流式 POST，请求方法、业务头、正文与未挂探针时一致。
+- `python-agent/mini_python/__init__.py` 用 ContextVar 隔离并发请求，在入口结束时解除对子节点的引用。跨线程追加与结束用同一把请求级锁。新增 `asgi.py` 的可选中间件及 `httpx.py` 的可选异步传输层。ASGI 只在发送成功后记状态，取消和异常继续抛出，栈只记录类型和函数名、行号。新增三条路径省略查询串。更新设计 5.9、主工程与根目录中英文 README 和[接入说明](production-ingest.md#nodejs-fetch-与-python-asgi)。
+- 初版启动时读取 Headers 属性触发了 Undici 加载。改成仅检查属性是否存在。临时 `python3 rss.py` 按轮换顺序分别启动三种版本各 10 次，加载探针后立即读取 `process.memoryUsage().rss`。改动前、提前加载版、最终版中位数分别为 40.99、46.46、41.01 MiB。仅代表本机进程启动快照。
+- `node --check` 检查探针与夹具，`python3 -m py_compile` 检查探针、夹具与验收脚本。按 4.44 执行 `bash scripts/build.sh` 和 Java SelfTest，均通过。`git diff --check` 通过。
+- 新增 `scripts/check-async-probes.py` 及 `scripts/fixtures/AsyncClient.js`、`asgi_client.py`、`asgi_lifecycle.py`。用没有 FastAPI、HTTPX 和 Uvicorn 的独立解释器运行 `scripts/check-async-probes.py --output <新目录> --lifecycle-only`，夹具用 `-S` 禁用 site。验证发头前异常、取消、未完成响应、尾部、分离任务、重复包裹，非 HTTP 透传。6 条独立 HTTP 入口无多报。
+- `python3 scripts/check-async-probes.py --output <新目录> --requests 1000` 使用 Node.js 22.15.0、Python 3.9.6、FastAPI 0.128.8、Uvicorn 0.39.0、HTTPX 0.28.1，本地回环测试接收器。16 并发共 1,000 条 Fetch → ASGI → HTTPX 与线程池 urllib 双出口，每条逐一匹配 5 个节点及两个下游实收的父 ID。另发一条真实 500 和一次取消，共收到 2,003 份报文、5,005 个节点。流式响应、原请求头、异常栈及测试敏感值排除通过。
+- 临时 `python3 https.py tls2` 使用隔离双租户 Rust HTTPS 收集端、真实探针和 Java 演示服务。Fetch → FastAPI → Java 订单 → Java 库存 `5bf501cdfdf49362d641d07449aecc8e` 共 10 个节点。Fetch → FastAPI `1962bb0fea360a89d9deb0123620726d` 共 3 个节点，均记录 500，含 Python 失败函数栈。另一租户查询均为 404。原 Node、Python 演示分别为 `537c3ca134469779879a3649f1ed1e00` 与 `42a80369127d44f7b00f4ce2ceb5eb71`，各 8 节点。时间顺序、服务归属、EXIT 父子、JDBC、M1、四进程、JVM 指标与慢请求通过。Java 真实 500 的 Trace ID `159afa0724c09c460b5a8bfa48975ff6`、Span ID `19a5905589633c48` 与异常堆栈、访问日志及应用 ERROR 相符。
+- 重跑标准 HTTP 的 `python3 scripts/check-polyglot-buffer.py --output <新目录>` 和 `--unsampled`。128 KiB 限额，16 并发，503 至少 30 秒。Node、Python 各成功 1 万次业务请求。业务 P95 2.402、2.999 ms，进程 RSS 峰值 60.22、20.73 MiB，导出峰值 114675、113673 字节，恢复后 0.23、0.65 秒确认队列归零。容量丢弃 10028、9975，发送丢弃 27、25，均含指标等遥测。零采样时慢请求与错误保留。上述性能数据仅适用于标准 HTTP 夹具。
+- 双租户长测 PID 35923 和 35943 仍在运行。2793 秒时每租户 275 次状态检查无失败，业务响应均为 200，队列峰值各 2、当前均为 0，无写入失败、拒绝或回滚。尚未换证。未验证真实 Gunicorn 预加载多进程、HTTPX 自定义代理或直调 Undici。仍需另测 Java 业务 P99 和全天压测收尾。
+
+### 4.49 Java HTTP 热点和尾延迟诊断
+
+2026-12-13。实现、离线构建、链路回归通过。M5 的标准 P99 仍未通过。测试使用 `mini-apm/logs/tail.WLjH8E/`，保留 7072 及 24 小时长测。未变更采样率、存储或压测验收阈值。
+
+- `scripts/LoadGen.java` 和 `scripts/check-agent-overhead.py` 在 `--diagnostics` 下记录正式请求的单调时间区间，计时结束后才写文件。按同机 HotSpot 的 `timenanos` GC 暂停区间计算订单、库存与负载进程各自的重叠次数及去重并集。临时 `python3 test_timeline.py` 核对边界相接、嵌套、跨进程去重，并重算 timeBefore、timeAfter 的 24 段共 24 万条记录，P99 与原输出一致。GC 日志反映时间重叠，不能证明因果。
+- 旧包运行 `python3 scripts/check-agent-overhead.py --diagnostics --output <新目录>`，reference 为原脚本，P99 增幅 72.05%。临时 `bash flight old` 在两台订单 JVM 启动 JFR，`jfr print --events jdk.ObjectAllocationSample,jdk.ExecutionSample --stack-depth 28`。按 HTTP 工作线程上的第一个探针栈帧统计，Reflect.call 在探针帧中最常见，47 个执行样本。JFR 加载本身有开销，该轮不作验收。
+- `trace/Tracer.java` 与 `trace/ServletAccess.java` 按实际 Servlet 请求类缓存方法句柄，直接调用 JDK HTTP 客户端，保留属性访问失败时的降级。新增 `scripts/fixtures/TraceHttpCost.java` 并扩展 `ReflectReloadCheck.java`。同步设计、工程 README 与[诊断口径](production-ingest.md#验证链路采样和业务开销)。
+- 按 4.44 重新运行离线构建、SelfTest、ExportBufferCheck、ExportBatchCheck、TraceAllocationCheck 和 ReflectReloadCheck。64 个隔离加载器全部回收，父 ID、属性写失败和 500 正确。每请求 1 次和 1 万次 JDBC 的分配分别为 760、51464 字节。使用 `javac --release 17` 编译 TraceHttpCost，以 `java -Xmx64m` 分别加载旧包和新包，按旧、新、新、旧重复两次。模拟未采样请求 CPU 时间中位数 408.5 → 328.5 ns，分配 1480 → 1344 字节。该测试不含网络和真实业务。
+- timeBefore、timeAfter 分别为新增诊断后旧包与新包的同机实测，负载同 4.44。无 / 有探针两组各 6 万次正式请求中，最慢的 600 次与任一 JVM 暂停重叠次数分别为 340 / 418、409 / 476。两轮 P99 增幅 136.42%、-7.27%。诊断关闭后独立启动三轮如下，各轮 5 次 500 与 3 次慢请求都保留，队列排空，正常导出无丢弃。
+
+| 目录 | 普通保留 / 200 | 无 / 有探针 P95 ms | 无 / 有探针 P99 ms | P99 增幅 |
+|---|---:|---:|---:|---:|
+| run1 | 24 | 1.391 / 1.318 | 3.0805 / 3.9085 | 26.88% |
+| run2 | 26 | 1.229 / 1.6655 | 2.6205 / 5.153 | 96.64% |
+| run3 | 16 | 1.7725 / 2.1495 | 4.4405 / 5.636 | 26.92% |
+
+- 临时 `python3 long.py --diagnostics --output <新目录>` 将同一对 JVM 的 ABBA 序列从 3 次延长到 9 次。各自 18 段 P99 中位数 2.158 / 2.230 ms，增幅 3.34%，按每 6 段分组分别为 74.05%、0.09%、-18.54%。不能用延长后的结果代替标准门槛。下一步在独立负载机上分离 CPU 竞争与预热影响。
+- 临时 `python3 https.py tls` 在独立 HTTPS Rust 实例核对原 Node 和 Python 链路分别为 `32b6f9f70b5818ac67f0640d3ff6181a`、`e31ba4b8c2ce469a945adcdb82750356`，各 8 个节点。JDBC、父子、时间顺序、M1、进程和 JVM 指标、慢请求、租户隔离通过。Fetch 经 FastAPI 到订单和库存共 10 个节点。Java 500 的 Trace ID `795a20e87bf6ab3c2495225c3ed8570a`、Span ID `f0318d1dba3fd27b` 与堆栈、访问日志、应用 ERROR 一致。`git diff --check` 通过。
+
+### 4.50 Java 请求体出口与实际父 ID
+
+2026-12-13。设计、实现、离线构建、真实 HTTP 和 HTTPS 上报通过。使用 4.49 的隔离输出目录。未修改现有 7072 或运行中的长测。
+
+- 新增 `scripts/check-http-write.py` 和 `scripts/fixtures/HttpWriteClient.java`。使用已有 OTLP 虚拟环境执行 `python scripts/check-http-write.py --binary collector-rust/target/release/mini-apm-collector --output <新目录>`。4.49 构建在 beforePost 复现固定长度 POST 下游返回 missing，调用方根下有两个出口。原代码只增强了读取输入流，连接建立后注入已经太晚。
+- 在 `instrument/Pointcuts.java`、`AgentBridge.java`、`trace/Tracer.java` 让 `getOutputStream` 与 `getInputStream` 共用 `pointcut.http-client`。输出前注入，等待业务读取时恢复同一出口，写入期间不占用当前节点。按本地请求记录连接弱引用，未读取响应时在入口结束时标为不完整，不主动触发读取。已记录的同连接多次取流只产生一次出口。超限不保留连接表条目，仅记最后一个跳过的连接以避免连续重复计数。同步设计、README 和接入说明。
+- 首版 firstPost 9 项通过，扩充后 post2 共 11 项通过。真实 Spring Boot 发送、接收并核对正文及父 ID，覆盖固定长度、分块、隐式 POST、缓冲、PUT、下游 500、两连接交错、GET 多次读取、未读响应、禁止输出异常及节点超限。正常固定长度 `5c3c1187ce3b5e3352e93883b63f7dc8`、下游 500 `8a855ea11a1cbaa56657804e59484ea6` 各 3 个节点。回环业务使用 HTTP，探针上报使用独立双租户 HTTPS。urllib3 提示本机 LibreSSL 版本警告，TLS 校验与查询成功。
+- 重跑 4.49 的构建、自测、64 个加载器释放、缓冲、重试、合批和分配检查。最终版本 TraceHttpCost 对比本轮最初版本，模拟 CPU 中位数 410.5 → 328.5 ns，分配 1480 → 1392 字节。相对 4.49 增加了连接跟踪成本。单 SQL / 万 SQL 的分配为 776 / 51480 字节。
+- 临时 `python3 https.py tlsPost` 再验 Node 和 Python → Java 订单 → 库存分别为 `f9dd27a918cdd3aa7c6550f30750aa6a`、`b83bdabb85944e30b498b834b1b007ec`，均为 8 个节点。Fetch 经过 FastAPI 共 10 个节点。M1、进程与 JVM 指标、JDBC、父子关系、时间、慢请求及隔离通过。Java 真实 500 `6195de19023f0c5c89402c2bd9999549` 的 `da74325a34dc0733` 关联堆栈、访问日志和应用 ERROR。
+- 再跑 `python3 scripts/check-agent-overhead.py --output <新目录>`，postRun 普通保留 24/200，错误 5/5，慢 3/3，导出无丢弃。无 / 有探针 P95 为 1.549 / 1.997 ms，P99 为 3.5535 / 4.0585 ms，增幅 14.21%，仍未达标。GC 后订单堆为 16971 / 17401 KiB。尚未覆盖 JDK HttpClient、跨线程读写、显式提前 connect 和流内部 write 异常。
+- 03:32 检查长测 PID 35923、35943 均存活，8049 秒时默认租户上报有 2 次 599、两路查询各 1 次 599。脚本将 OSError 和 HTTPException 合并计为 599，无法由此判断具体异常或是否落库。各租户 792 次轻量状态成功、无失败，队列无写失败、拒绝或回滚。此轮无法通过全程无中断验收。只读扫描已有审计中 default 的 /api/traces，02:39:09.721 前出现 11.33 秒完成时间间隔。不能据此确认根因。原任务继续运行，仍需核对换证窗口与最终计数。
+
+### 4.51 区分长测通信异常、写入回执和实际计数
+
+2026-12-13。设计、脚本及隔离换证测试完成。输出在 `mini-apm/logs/tail.WLjH8E/`。现有 24 小时进程仍使用启动时加载的旧版脚本，未中止、未热改、未向其库写测试数据。
+
+- 旧长测 03:37 仍在运行，8342 秒时默认租户保持连接查询、新连接查询分别 1 次 599，上报 2 次 599。两租户各 821 次轻量状态检查成功。队列峰值各 2，写失败、拒绝、回滚均 0。收集端 RSS 采样峰值 823.75 MiB。缺少原始异常具体类别，当前无法归因。
+- 用临时 `python3 gaps.py` 扫描已有审计，再用 `python3 window.py` 通过 HTTPS 只读查询 02:38:47 至 02:39:19 两个租户的 bench-orders 链路。各 252 条。默认租户两个写入分片都在 02:38:58.428 至 02:39:08.431 之间出现约 10 秒的请求起点间隔，序号分别为 57318 → 57320、57303 → 57305，按步长 2 未跳号。审计完成时间与请求起点为不同口径。
+- 03:37:19 临时 `python3 reconcile.py` 通过受信任的回环 TLS 读取默认租户。全量计数前后两次读取最新链路，最新偶数序号 99134、奇数序号 99119 均未变化，由此计算模拟链路 99127 条。加 2 条预检后应为 99129 条、793032 个节点，查询结果一致。仅为该时点的计数，不能排除后续缺失，也不意味着客户端无中断。原脚本最终以 200 回执加 2 严格断言，若存在已提交但未收到确认的请求，可能在收尾 500 前因计数差异退出。到期须核实旧任务进程、回执和 real-500.log，缺失时单独核对两个租户及执行末次 500。
+- `scripts/benchmark-rotation-soak.py` 增加有界的 `request-errors.jsonl` 和每流最近错误，记录耗时、异常类型、时间、写入序号及是否接近换证。不记录令牌、正文、URL 和异常消息。对两个租户分别计算实际条数减确认条数的差值。计数不等时继续收尾，`countsPassed` 和 `loadPassed` 必须为 false。更新设计 11.15 和[验收说明](production-ingest.md#上报查询与管理鉴权)。
+- `python3 -m py_compile scripts/{benchmark-rotation-soak,check-rotation-errors}.py`、`git diff --check` 通过。以下均使用独立本机 CA、内嵌 Rust 收集端、`--openssl /opt/homebrew/opt/openssl@3/bin/openssl`。新建 `python3 scripts/check-rotation-errors.py --binary collector-rust/target/release/mini-apm-collector --output <新目录>`。16 秒内在第 8 秒换证，实际写入后注入一次客户端 TimeoutError，查询收到响应后注入一次 ConnectionResetError。两个租户都留下最终计数，差异为一条链路、8 个节点，测试按预期判负且收尾夹具执行。此夹具只验证回调执行，不代替真实 500。另注入 200 次错误，保留 16 行样本，计数和最后一个序号正确。
+- `python3 scripts/benchmark-rotation-soak.py --seconds 16 --rotate-after 8 --sample-seconds 1 --binary <同上> --output <新目录>` 健康对照两租户各 194 条、1552 个节点，两类日志各 50 条，计数差均为零，负载及状态均通过。临时 `python3 fault.py <二进制> <新目录>` 注入一次状态超时，18 秒完成换证，两租户计数一致，状态判负，负载判通过，整体判负。
+
+### 4.52 隔离本地审计写入并定位收集端超时
+
+2026-12-13。设计与代码完成，Rust 离线构建、单测、内嵌库和双租户本机 HTTPS 回归通过。结果在 `mini-apm/logs/stall.oXozsh/`。未替换 7072、61322 或原长测脚本进程。没有更改存储格式或探针协议。
+
+- Rust `audit.rs` 改用一个专用写线程和 128 个有界排队位置，沿用原 128 个审计请求席位。只在收到文件写入确认后响应，保留管理与登录同步落盘。写盘失败时停止并拒绝待确认和后续审计。测试模拟磁盘阻塞、仅剩一个 Tokio 阻塞线程、客户端取消、队列饱和和文件写入失败。独立线程减少对阻塞线程池的占用，租户之间仍共享审计文件。
+- 新增 `timing.rs`，在 `auth.rs`、`db.rs`、`ingest.rs`、`main.rs`、`writer.rs` 按租户记录写行、提交、查询和审计的等待与执行时间。状态接口增加 `storageTiming`、`committedWithoutReceiver`。单测覆盖回退重试的阶段次数和同批两个请求中仅一个内部接收端断开。双租户及换证脚本保留诊断快照。同步设计 11.14、工程 README 及[统计口径](production-ingest.md#分阶段定位超时)。
+- 使用本机 DuckDB 2.0.1 动态库。在 `collector-rust` 执行 `cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`、`cargo test --release --locked --offline`、`cargo build --release --locked --offline`，36 项测试通过。主工程执行 `python3 -m py_compile scripts/{benchmark-tenants,benchmark-rotation-soak,check-rotation-errors}.py` 和 `git diff --check` 通过。
+- `python3 scripts/benchmark-tenants.py --binary <改动前快照或本次 release> --output <新目录> --seconds 20 --writers 16 --readers 4`，按旧、新、新、旧顺序各跑一轮。链路每秒 366.03、477.99、521.03、566.51，链路 P95 依次 71.95、29.97、26.46、19.64 ms，查询 P95 77.74、33.13、15.05、8.91 ms，采样 RSS 峰值 297.31、306.5、328.5、349.95 MiB。各轮隔离与审计通过，队列峰值各 8，错误、拒绝、回滚均 0。结果随执行顺序变化，不能据此认定稳定提速或内存下降。
+- `python3 scripts/benchmark-quack.py --backend embedded --collector-bin collector-rust/target/release/mini-apm-collector --requests 10000 --workers 16` 实测 884.15 条/秒，写入与混合查询 P95 为 19.68、8.76 ms，RSS 峰值 156.45 MiB。强制重启和重试去重后 10001 条链路、80008 个节点，重复发送一条 1200 节点的大请求后 10002 条、81208 个节点。未找到原临时 Quack 扩展，本轮未复测远程后端。
+- `java -cp 'collector/target/collector.jar:collector/target/lib/*' mini.apm.collector.storage.JsonlMigrator "$PWD/data" <新库>` 连跑两遍。进程、链路、指标、事件首次分别导入 46、105、18547、46，失败 0。第二次全部跳过。四个原件 `shasum -a 256 -c` 通过。
+- `python3 scripts/check-rotation-errors.py --binary <release> --output <新目录> --openssl /opt/homebrew/opt/openssl@3/bin/openssl` 通过。16 秒本机换证测试在已收到 200 后模拟丢失一次写入回执和一次查询响应。按预期判负，差额为 1 条链路、8 个节点。两个租户六阶段均有数据，内部接收端丢失数为 0，符合故障注入时点。
+- `python3 scripts/benchmark-rotation-soak.py --binary <release> --output <新目录> --seconds 20 --rotate-after 10 --sample-seconds 1 --openssl /opt/homebrew/opt/openssl@3/bin/openssl` 最终短测两租户各 242 条、1936 个节点、两类日志各 62 条。新连接看到新证书，保持连接及新连接查询和上报均无错误，状态各 20 次成功，队列峰值各 1，RSS 峰值 272.44 MiB。另跑 24 秒第 12 秒换证对照，同样通过。
+- 临时回环脚本 `python3 -u https.py tls-final` 使用独立本机 CA、动态 HTTPS 端口、演示服务 8081–8084。Node 和 Python 分别调用两个 Java 服务，各 8 个节点，父子关系、服务归属、时间顺序、JDBC、探针隔离、进程与指标、慢请求通过。真实 Java 500 的 Trace ID `c0c8dd469c6181ac6879000227f43b5a`，Span ID `dc459c6489be5e91`。状态 500、IllegalStateException、请求日志与应用 ERROR 对齐。额外验证 Fetch → ASGI → Java 正常链 10 个节点和异常链 3 个节点。
+- 03:51 只读核对 61322 的旧版长测，已运行 9153 秒。两个租户各 901 次状态采样成功，队列峰值各 2，拒绝、失败、回滚均 0，RSS 峰值 823.75 MiB。默认租户仍有 2 次写入和 2 次查询通信异常。两个租户写入执行峰值 11.250 秒和 9.163 秒，排队峰值 0.348 秒和 0.203 秒。历史峰值无时间戳，无法证明与通信异常同时发生。原任务无法满足零中断要求，继续保留至换证和收尾以核对计数及真实 500。下一步在新版本持续负载中对照慢阶段和异常时刻，复测 Quack。
+
+### 4.53 合并等待中的链路与指标查询，限制大响应并发
+
+2026-12-13。设计、代码、离线构建和本机端到端测试完成。证据目录为 `mini-apm/logs/list.R9Jxuy/`。未重启旧版 7072 或 61322，没有变更数据库格式和探针协议。
+
+- 新增 `collector-rust/src/read_queue.rs`，通过 `main.rs` 接入链路列表和普通指标快照。只合并同租户、同接口、所有参数值相等且尚未开始查库的请求。每个请求单独鉴权、准入、返回和审计。首个请求断开时其他请求可继续。开始 SQL 前关闭该组，保证后续新请求可以读到新提交。每个租户对这两个接口共用 4 个大响应发送席位。同步设计 11.6、工程 README、[压测与计数说明](production-ingest.md#大数据量查询压测)及 `benchmark-tenants.py` 的状态快照。
+- `collector-rust` 下使用本机 DuckDB 2.0.1 执行 `cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`、`cargo test --release --locked --offline`、`cargo build --release --locked --offline`。42 项单测通过，覆盖参数与游标、断开、失败重试、席位随响应释放及 HTTP 版本差异。主工程 `python3 -m py_compile scripts/{benchmark-query-load,benchmark-tenants,check-trace-batch}.py` 和 `git diff --check` 通过。
+- 初版只合并列表时 32 并发混合查询由 117.46 到 245.97 请求/秒，但 RSS 采样峰值由 341.52 升至 428.88 MiB。合并指标后一次并发大响应测试出现 IncompleteRead，预期 13,538,949 字节，仅收到 6,296,830。保留 `new2.log`。临时 `python3 wide.py <二进制> <夹具> <输出> 10` 每轮用 32 个客户端读 64 次全天指标，逐次核对 SHA-256。加入发送席位前后各 640 次均完整，`netstat -m` 的全机网络内存分配拒绝累计增量分别为 79,712 和 0。原截断未能稳定复现，全机数据不证明单次故障原因。
+- `python3 scripts/benchmark-query-load.py --binary <快照> --fixture logs/query-ab.Ss7768/fixture.duckdb --output <新目录> --clients 32 --repeats 200 --wide-clients 32 --wide-requests 64 --reference <基线>/result.json`。15 万条链路、120 万个节点，单租户本机 HTTP，持续写入事件，每轮 600 次混合读和 64 次全天指标读。基线使用本轮修改前二进制。8 轮共用同一份只读夹具副本来源，11 类响应摘要一致，写失败和最终积压均为 0。以下压测在仅涉及鉴权提前拒绝的连接修正前完成。
+- 固定条件按旧、新、新、旧顺序测试。旧版混合吞吐 172.90、171.16 请求/秒，列表 P95 220.88、250.86 ms，全天指标 P95 1729.26、1800.49 ms，采样 RSS 峰值 672.39、685.17 MiB。新版分别为 691.93、628.19 请求/秒，60.49、74.79 ms，291.48、366.94 ms，523.72、518.00 MiB。每轮 200 次列表请求实际执行 21 次，264 次指标请求执行 27、28 次，大响应等待 49、52 次，超时 0。新旧用时不同，事件写入量也不同。
+- 新增 `--distinct-windows`，每次列表或指标请求使用不同时间上界，所有返回字节仍相同。再按旧、新、新、旧顺序测试，实际合并 0 次。旧版混合吞吐 182.84、160.80，新版 170.76、156.68 请求/秒，分别低 6.6% 和 2.6%。列表 P95 从 195.87、228.02 升至 213.76、286.72 ms，全天指标 P95 从 1661.55、1700.70 变为 1640.94、1703.02 ms。独立时间窗未见提速，仍需优化。
+- 从 DuckDB 官方扩展目录取得 v2.0.1/osx_arm64 的 httpfs 与 quack 签名扩展，未关闭签名校验。执行 `python3 scripts/benchmark-quack.py --backend <embedded|quack> --collector-bin collector-rust/target/release/mini-apm-collector --requests 10000 --workers 16`，远端另加 `--extensions <输出目录>/ext`。两轮独立测试的内嵌与 Quack 吞吐为 787.04、225.93 条/秒，写 P95 为 24.09、81.02 ms，混合查询 P95 为 14.62、9.00 ms。内嵌 RSS 峰值 172.06 MiB。Quack 收集端 97.20 MiB、存储 266.66 MiB、同一时点总峰值 337.73 MiB。内嵌强制重启和 Quack 停库 503、同一收集端各重建一次读写会话、重试去重与冲突回滚均通过。两组最终 10002 条、81208 节点。回环测试，未验证跨主机断网。
+- `python3 scripts/check-trace-batch.py --binary <release> --output <新目录>` 通过。新增两租户同参数的 128 次并发读，分别验证 67 条与空链路列表、同服务不同指标值、每次独立请求 ID 与审计租户、路由和状态。最终一轮实际执行 31 次，共享 97 次。原批上报、重复写、冲突回滚及重试通过。
+- OTLP 虚拟环境运行 `python scripts/check-otlp.py --binary <release> --output <新目录> --otlp-port <临时端口>` 验证真实 HTTP 500、堆栈和两类日志。临时 `python metrics.py <release> <新目录>` 执行 `check-otlp-metrics.py` 的 `wire_checks`。前 8 次有 3 次在 401 后复用连接发送下一次请求时出现 BrokenPipe。修改 `auth.rs` 对仍有未读请求体的 HTTP/1 鉴权提前拒绝显式关闭连接，保留原告知状态和 HTTP/2 行为。未修改 wire_checks，连续 12 次通过，含鉴权、解压限额、重传后 3 个有效指标点、直方图、纳秒精度和租户隔离。环境仍有 urllib3 LibreSSL 提示。未定位到官方 Java Agent JAR，本轮未重跑该脚本的官方 JVM Agent 部分。
+- 最终 release 用 `python3 scripts/benchmark-rotation-soak.py --binary <release> --output <新目录> --seconds 32 --rotate-after 16 --sample-seconds 1 --rate-per-tenant 40 --openssl /opt/homebrew/opt/openssl@3/bin/openssl` 通过。双租户各 31 次状态采样成功，链路分别 1207、1205，两类日志各 303 条。回执与计数相等，换证前后无通信异常，队列峰值各 2，RSS 采样峰值 253.80 MiB。临时回环脚本 `python3 -u https.py tls-verified` 检查 Node、Python 分别经订单调用库存各 8 个 Span，父子关系、时序、JDBC、进程、指标、隔离和慢请求均通过。真实 Java 500 的 Trace ID `082b1213379629e02c85b0ff7eca8b89`、Span ID `7bd7b944d06421fc` 与请求日志、应用 ERROR、异常堆栈一致。Fetch → ASGI → Java 正常和异常链分别 10、3 个节点。
+- 04:09 核对原 24 小时长测进程仍运行，已过 10256 秒。两租户各 1010 次状态采样成功，队列峰值各 2，写失败、拒绝及回滚 0，采样 RSS 峰值 823.75 MiB。默认租户仍有 2 次写入和 2 次查询通信异常，不能通过零中断验收。下一步排查不同时间窗下的高并发开销，跟踪原长测的换证及最终计数与真实 500，持续负载下复核新版本的大响应发送限制。
+
+### 4.54 滑动时间窗查询、离线部署与长测中断核验
+
+2026-12-13。查询优化的设计、代码、离线构建、本机回归完成。双租户 24 小时验收重新开始，未到换证时间。证据位于 `mini-apm/logs/window.avwXtX/`，下文称为 `$p`。数据库格式、探针协议和界面保持不变。
+
+- `collector-rust/src/queries.rs` 在候选查询内复用必要的 Span 列，按 Trace ID 确定根、服务数和实际错误状态。仅当候选已满且有效根不足以判定下一页时回退。补测候选全是子片段、相同时间戳、尾页、空结果、跨时间窗节点和同服务多实例。`main.rs`、`read_queue.rs`、`timing.rs` 分开统计等待、取数和编码。同步设计 11.6、主工程 README 和 [压测说明](production-ingest.md#大数据量查询压测)。
+- 本机重启后原临时目录中的动态库不可用。复用本机构建缓存，确认 DuckDB v2.0.1。执行 `DUCKDB_LIB_DIR="$p/offline" bash scripts/package-rust.sh "$p/release"`，将输出目录移至 `$p/portable`，用 `otool -l` 检查相对加载路径，移动后的 macOS arm64 包通过实际启动与压测。Linux 分支未实测。设置 DUCKDB_LIB_DIR 和 DYLD_LIBRARY_PATH 后在 collector-rust 运行 `cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings`、`cargo test --release --locked --offline`、`cargo build --release --locked --offline`。新测试初次格式检查有差异，rustfmt 后全部通过，43 项单测通过。
+- `python3 scripts/benchmark-query-load.py --binary <版本> --fixture logs/query-ab.Ss7768/fixture.duckdb --output <新目录> --clients 32 --repeats 200 --wide-clients 32 --wide-requests 64 --sliding-windows --reference "$p/sliding-base/result.json"`。复制本轮源码，仅用 HEAD 的 TraceQuery 查询和翻页实现构建对照，依次运行 old1、new1、new2、old2。15 万条链路、120 万个 Span、207360 个指标点，每轮 600 次混合查询和 64 次全天指标查询，持续写入事件。11 个预热摘要和 664 个计时摘要逐项一致，查询合并为 0，写队列峰值 1，最终积压、写失败和大响应超时均为 0。
+- 旧版两轮混合吞吐 186.65、170.72 请求/秒，新版 219.01、218.65。链路列表 P95 从 184.99、214.47 ms 降至 156.77、153.79 ms。列表平均等待从 155.55、170.03 ms 降至 132.32、132.43 ms，平均取数从 17.77、19.54 ms 降至 12.74、12.78 ms。全天指标 P95 旧版 1520.88、1662.65 ms，新版 1545.49、1570.92 ms。RSS 采样峰值旧版 593.70、667.84 MiB，新版 599.80、659.48 MiB。后二项未见稳定改善。此前尝试提前释放读连接时，采样峰值从 614.91 升至 718.56 MiB，全天指标 P95 从 1617 升至 1869 ms，未保留该方案。新增报告模式字段后以 4 并发分别回归固定条件、独立上界、滑动时间窗。
+- 旧长测 `logs/writes.TWyorG/soak-24h` 最后快照 15503 秒，两租户各 1526 次状态成功，默认租户写入、查询各 2 次通信异常。主机 09:19 启动后原压测进程和收集端已消失，未取得换证及最终回执，中断原因未定。用临时只读 JDBC 程序 `java -cp 'collector/target/lib/*' "$p/work/Reconcile.java" <默认库> <租户 B 库>` 核对两库分别 184086、184158 条链路，每条 8 个 Span，各写入分片内部连续。请求日志与应用 ERROR 各 46022、46041 条，按两个 ID 双向关联无缺项。读前读后 SHA-256 一致。无法据此确认所有提交都收到了回执。
+- 对 7072 两个数据库离线备份，逐字节比较并记录 SHA-256。通过 `$p/live/start.sh` 和 `python3 "$p/live/demo-start.py"` 恢复 HTTPS 7072、OTLP 4318、两个订单服务 18085 和 18086 及其日志采集。初次等待 2 秒时连接尚未就绪，实际监听后未鉴权查询返回 401。`python3 "$p/live/final-500.py"` 核对两条真实 500，默认租户 `9bbfb0abe0a0b609e598f5c5f62a9372` / `fba38f3b1ade8245`，租户 B `35f392ac75815c2aa2128dec7953f0af` / `8735abb7a032a148`。客户端、Span、请求日志均为 500，堆栈、应用 ERROR 和独立审计匹配。互查返回 404 且关联日志为空。
+- `python3 -u "$p/work/poly.py"` 通过，Node 和 Python 经订单到库存的链路分别为 `3eb9e797f5ead9501b963d331a7ff9b6`、`a814b5d6db434953b2ed191ce62806bd`，各 8 个 Span。父子、时序、JDBC、类加载隔离、四服务进程、JVM 指标和慢请求 811909 微秒均通过。临时 8081–8084 服务已退出。`python3 scripts/check-trace-batch.py --binary "$p/portable/mini-apm-collector" --output "$p/check-batch"` 通过批量、重试、回滚、恢复及双租户并发查询和独立审计。
+- `python3 scripts/benchmark-rotation-soak.py --binary "$p/portable/mini-apm-collector" --output "$p/short" --seconds 32 --rotate-after 16 --sample-seconds 1 --rate-per-tenant 40 --openssl /opt/homebrew/opt/openssl@3/bin/openssl` 通过。换证前后十路请求全部成功，两租户分别 1143、1145 条链路，日志各 287 对，计数差 0，各 31 次状态采样成功，队列峰值 2，采样 RSS 峰值 308.48 MiB。
+- 新增 `python3 scripts/inspect-rotation-soak.py <目录>`。只读核验旧长测为 interrupted，短测为 passed，新长测为 pending。`python3 scripts/check-rotation-errors.py --binary "$p/portable/mini-apm-collector" --output "$p/status-verify" --openssl /opt/homebrew/opt/openssl@3/bin/openssl` 验证过期进度、进程中断、缺失收尾、丢回执、查询重置、计数差异及失败回执。脚本语法检查和 `git diff --check` 通过。
+- 09:41:47 用同一版收集端启动新长测，参数改为 `--output "$p/soak-24h" --seconds 86400 --rotate-after 43200 --sample-seconds 10 --rate-per-tenant 12 --completion-script "$p/finish/final-500.py"`。独立回环 61085，PID 20019、20039。前 101 秒两租户各 1170 次链路写入成功，无通信异常，队列峰值各 2。下一步核对 12 月 13 日 21:41:47 的换证、12 月 14 日 09:41:47 以后的完整回执与 7072 真实 500，继续排查全天指标响应开销。本地 CA 与独立端口的测试不能证明生产证书或外部审计归档验收通过。
+
+### 4.55 中英文首页与源码发布前验证
+
+2026-12-13。更新仓库首页和英文 README，使用隔离演示的跨语言时间轴与 Java 500 堆栈截图，说明默认内嵌 DuckDB、Java 本地演示、Rust HTTPS 试点及 OTLP/HTTP 的适用范围。截图使用示例主机名。压测数字引用 4.54 的两轮本机测试。同步路线图中的日志关联现状。此阶段没有改变运行时设计。
+
+- 使用 `git checkout-index --all --prefix=<临时目录>/` 从暂存文件导出干净的构建输入。首次使用本机 Maven 默认仓库失败，改用 `MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh` 后离线构建通过，依赖仍要求预先缓存。Java SelfTest、`cargo fmt --check`、`cargo test --release --offline --locked`（43 项）、Python 编译及 Bash、Node.js 语法检查通过。
+- 在导出目录运行 `bash scripts/start-all.sh`。首次启动会话结束后演示进程退出，独立会话重启通过。`curl -i 'http://127.0.0.1:8081/api/orders/1?fail=true'` 返回 500，Span 与异常栈中的 IllegalStateException 符合预期。8083 的 /api/node 和 8084 的 /api/py 分别经订单和库存服务，各 8 个 Span，父子、时序和 JDBC 归属通过。Playwright 检查中英文详情和窄屏链路列表。核对 PID 后用 `bash scripts/stop-all.sh` 关闭本轮五个演示进程。7072 和独立长测未重启。
+- 临时脚本校验 README 的本地文件、章节链接和图片，`git diff --cached --check` 及新增文本敏感信息检查通过。发布前 GitHub 流量接口汇总为 0 次页面浏览、22 次克隆、16 个独立克隆来源。后续需要另行核对访问与使用情况，克隆数不能代表用户数。
 
 ## 5. M9 已确定的边界
 

@@ -74,12 +74,7 @@ pub fn overview(db: Db<'_>, from: i64, to: i64, service: Option<&str>) -> Result
           p95Ms:=round(quantile_cont(duration_micros,0.95)/1000,2),maxMs:=round(max(duration_micros)/1000,2)))::VARCHAR
         FROM windowed GROUP BY service,root_name ORDER BY quantile_cont(duration_micros,0.95) DESC,count(*) DESC LIMIT 12
     "#),&params)?;
-    let slow=db.json(&format!(r#"{span_sql}
-        SELECT to_json(struct_pack(service:=service,sql:=name,calls:=count(*),errors:=count(*) FILTER(WHERE error),
-          avgMs:=round(avg(duration_micros)/1000,2),maxMs:=round(max(duration_micros)/1000,2),
-          sampleTraceId:=arg_max(trace_id,duration_micros)))::VARCHAR
-        FROM windowed WHERE component='jdbc' GROUP BY service,name ORDER BY avg(duration_micros) DESC,count(*) DESC LIMIT 12
-    "#),&params)?;
+    let slow = crate::slow_sql::overview(db, filter, &params)?;
     let mut errors=db.json(&format!(r#"{span_sql}
         SELECT to_json(struct_pack(service:=service,name:=name,component:=component,count:=count(*),
           lastSeenMs:=max(start_micros)//1000,sampleTraceId:=arg_max(trace_id,start_micros),
@@ -87,6 +82,7 @@ pub fn overview(db: Db<'_>, from: i64, to: i64, service: Option<&str>) -> Result
         FROM windowed WHERE error GROUP BY service,name,component ORDER BY count(*) DESC,max(start_micros) DESC LIMIT 15
     "#),&params)?;
     for error in &mut errors {
+        crate::slow_sql::hide_legacy(error);
         let tags = error.as_object_mut().unwrap().remove("tags").unwrap();
         let message = tags["error"]
             .as_str()
@@ -133,12 +129,13 @@ pub fn topology(db: Db<'_>, from: i64, to: i64) -> Result<Value> {
         WHERE c.service<>p.service AND c.start_micros BETWEEN ? AND ?
         GROUP BY p.service,c.service ORDER BY count(*) DESC
     "#,&params)?;
-    edges.extend(db.json(r#"
-        SELECT to_json(struct_pack(source:=service,target:='db:'||service||'-h2',protocol:='JDBC',calls:=count(*),
-          errors:=count(*) FILTER(WHERE error),errorRate:=round(100.0*count(*) FILTER(WHERE error)/count(*),2),
+    let sql = crate::slow_sql::source("");
+    edges.extend(db.json(&format!(r#"{sql}
+        SELECT to_json(struct_pack(source:=service,target:='db:'||service||'-'||engine,protocol:=CASE WHEN bool_and(component='jdbc') THEN 'JDBC' ELSE 'SQL' END,
+          system:=engine,calls:=count(*),errors:=count(*) FILTER(WHERE error),errorRate:=round(100.0*count(*) FILTER(WHERE error)/count(*),2),
           avgMs:=round(avg(duration_micros)/1000,2),p95Ms:=round(quantile_cont(duration_micros,0.95)/1000,2)))::VARCHAR
-        FROM spans WHERE component='jdbc' AND start_micros BETWEEN ? AND ? GROUP BY service
-    "#,&params)?);
+        FROM sql_spans GROUP BY service,engine
+    "#),&params)?);
     for edge in &edges {
         let source = edge["source"].as_str().unwrap();
         let target = edge["target"].as_str().unwrap();
@@ -150,9 +147,10 @@ pub fn topology(db: Db<'_>, from: i64, to: i64) -> Result<Value> {
         nodes
             .entry(source.into())
             .or_insert_with(|| node(source, if jdbc { "java" } else { "unknown" }));
-        if jdbc {
-            nodes.insert(target.into(),json!({"id":target,"name":format!("{source} DB"),"type":"database",
-                "language":"SQL/JDBC","requests":edge["calls"],"errors":edge["errors"],"errorRate":edge["errorRate"],
+        if edge["system"].is_string() {
+            let engine = edge["system"].as_str().unwrap_or("SQL");
+            nodes.insert(target.into(),json!({"id":target,"name":format!("{source} · {engine}"),"type":"database",
+                "language":edge["protocol"],"requests":edge["calls"],"errors":edge["errors"],"errorRate":edge["errorRate"],
                 "avgMs":edge["avgMs"],"p95Ms":edge["p95Ms"]}));
         } else {
             nodes

@@ -1,4 +1,5 @@
 use crate::{
+    alert_queue::AlertQueue,
     db::{Backend, Db, Session},
     ingest::{self, Kind},
 };
@@ -19,6 +20,7 @@ type Action = Box<dyn FnOnce(Db<'_>) -> Result<Value> + Send>;
 
 enum Work {
     Telemetry {
+        queued: Instant,
         items: Vec<(Kind, Value)>,
         budget: OwnedSemaphorePermit,
         reply: Reply,
@@ -28,6 +30,8 @@ enum Work {
 
 #[derive(Default)]
 pub struct Stats {
+    pub timing: Arc<crate::timing::Timings>,
+    pub committed_without_receiver: AtomicU64,
     pub depth: AtomicU64,
     pub depth_peak: AtomicU64,
     pub bytes_peak: AtomicU64,
@@ -37,9 +41,16 @@ pub struct Stats {
     pub failed: AtomicU64,
     pub rejected: AtomicU64,
     pub telemetry_batches: AtomicU64,
+    pub trace_appends: AtomicU64,
+    pub trace_fallbacks: AtomicU64,
+    pub last_batch_wait_us: AtomicU64,
+    pub max_batch_wait_us: AtomicU64,
+    pub last_batch_run_us: AtomicU64,
+    pub max_batch_run_us: AtomicU64,
 }
 
 pub struct Writer {
+    alerts: Option<AlertQueue>,
     send: Option<SyncSender<Work>>,
     worker: Option<std::thread::JoinHandle<()>>,
     budget: Arc<Semaphore>,
@@ -61,11 +72,17 @@ impl Writer {
                 crate::setting("MINI_WRITE_TIMEOUT_MS", 10_000, 100, 60_000)? as u64,
             );
         let mut session = Session::new(backend);
-        session.run(|db| {
+        let direct = session.run(|db| {
             db.initialize()?;
             ingest::init_writer(db)
         })?;
         let reader = session.reader()?;
+        let capacity = crate::setting("MINI_ALERT_QUEUE_CAPACITY", 8, 0, 256)?;
+        let alerts = if capacity > 0 && !session.backend.remote() {
+            Some(AlertQueue::new(session.reader()?, capacity))
+        } else {
+            None
+        };
         let connections = session.opened.clone();
         let (send, recv) = mpsc::sync_channel(limit);
         let stats = Arc::new(Stats::default());
@@ -78,11 +95,13 @@ impl Writer {
                     recv,
                     &worker_stats,
                     batch,
+                    direct,
                     Duration::from_millis(flush as u64),
                 )
             })?;
         Ok((
             Self {
+                alerts,
                 send: Some(send),
                 worker: Some(worker),
                 budget: Arc::new(Semaphore::new(bytes)),
@@ -102,10 +121,6 @@ impl Writer {
         self.bytes - self.budget.available_permits()
     }
 
-    pub async fn submit(&self, kind: Kind, node: Value, bytes: usize) -> Result<Value> {
-        self.submit_batch(vec![(kind, node)], bytes).await
-    }
-
     pub async fn submit_batch(&self, items: Vec<(Kind, Value)>, bytes: usize) -> Result<Value> {
         let Ok(budget) = self.budget.clone().try_acquire_many_owned(bytes as u32) else {
             self.stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -118,6 +133,7 @@ impl Writer {
             .fetch_max(self.used_bytes() as u64, Ordering::Relaxed);
         self.enqueue(
             Work::Telemetry {
+                queued: Instant::now(),
                 items,
                 budget,
                 reply,
@@ -125,6 +141,23 @@ impl Writer {
             result,
         )
         .await
+    }
+
+    pub fn alert_status(&self) -> Value {
+        self.alerts
+            .as_ref()
+            .map(AlertQueue::status)
+            .unwrap_or_else(|| serde_json::json!({"mode":"shared"}))
+    }
+
+    pub async fn alert(
+        &self,
+        work: impl FnOnce(Db<'_>) -> Result<Value> + Send + 'static,
+    ) -> Result<Value> {
+        match &self.alerts {
+            Some(queue) => queue.submit(self.timeout, work).await,
+            None => self.action(work).await,
+        }
     }
 
     pub async fn action(
@@ -169,7 +202,14 @@ impl Drop for Writer {
     }
 }
 
-fn run(mut session: Session, recv: Receiver<Work>, stats: &Stats, max: usize, flush: Duration) {
+fn run(
+    mut session: Session,
+    recv: Receiver<Work>,
+    stats: &Stats,
+    max: usize,
+    direct: bool,
+    flush: Duration,
+) {
     let mut pending = None;
     while let Some(work) = pending.take().or_else(|| recv.recv().ok()) {
         match work {
@@ -179,7 +219,7 @@ fn run(mut session: Session, recv: Receiver<Work>, stats: &Stats, max: usize, fl
                 observe(stats, &result, 1, false);
                 let _ = reply.send(result);
             }
-            first @ Work::Telemetry { .. } => {
+            first @ Work::Telemetry { queued, .. } => {
                 let deadline = Instant::now() + flush;
                 let mut batch = vec![first];
                 while batch.len() < max {
@@ -195,19 +235,30 @@ fn run(mut session: Session, recv: Receiver<Work>, stats: &Stats, max: usize, fl
                     }
                 }
                 stats.depth.fetch_sub(batch.len() as u64, Ordering::Relaxed);
+                // Time since the first request in this batch entered the queue,
+                // including coalescing. Track execution separately through commit.
+                let began = Instant::now();
+                let wait = began.duration_since(queued).as_micros() as u64;
+                stats.last_batch_wait_us.store(wait, Ordering::Relaxed);
+                stats.max_batch_wait_us.fetch_max(wait, Ordering::Relaxed);
+                let mut mode = ingest::TraceWrite::Staged;
                 let result = session.run(|db| {
-                    db.transaction(|db| {
-                        ingest::write(
-                            db,
-                            batch.iter().flat_map(|item| match item {
-                                Work::Telemetry { items, .. } => {
-                                    items.iter().map(|(kind, node)| (*kind, node))
-                                }
-                                _ => unreachable!(),
-                            }),
-                        )
-                    })
+                    let items = batch.iter().flat_map(|item| match item {
+                        Work::Telemetry { items, .. } => {
+                            items.iter().map(|(kind, node)| (*kind, node))
+                        }
+                        _ => unreachable!(),
+                    });
+                    ingest::write(db, items, direct, &mut mode, &stats.timing)
                 });
+                if mode == ingest::TraceWrite::Fallback {
+                    stats.trace_fallbacks.fetch_add(1, Ordering::Relaxed);
+                } else if result.is_ok() && mode == ingest::TraceWrite::Appended {
+                    stats.trace_appends.fetch_add(1, Ordering::Relaxed);
+                }
+                let elapsed = began.elapsed().as_micros() as u64;
+                stats.last_batch_run_us.store(elapsed, Ordering::Relaxed);
+                stats.max_batch_run_us.fetch_max(elapsed, Ordering::Relaxed);
                 observe(stats, &result, batch.len() as u64, true);
                 for item in batch {
                     let Work::Telemetry { reply, budget, .. } = item else {
@@ -218,7 +269,11 @@ fn run(mut session: Session, recv: Receiver<Work>, stats: &Stats, max: usize, fl
                         .as_ref()
                         .map(|_| Value::Null)
                         .map_err(|_| anyhow::anyhow!("write transaction failed"));
-                    let _ = reply.send(reply_result);
+                    if reply.send(reply_result).is_err() && result.is_ok() {
+                        stats
+                            .committed_without_receiver
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -242,5 +297,52 @@ fn observe<T>(stats: &Stats, result: &Result<T>, writes: u64, telemetry: bool) {
         if std::env::var("MINI_RUST_DEBUG_SQL").as_deref() == Ok("1") {
             eprintln!("storage debug: {:#}", result.as_ref().err().unwrap());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn lost_internal_receiver_counts_only_the_committed_request() -> Result<()> {
+        let mut session = Session::new(Backend::Embedded {
+            path: ":memory:".into(),
+            threads: 1,
+            memory: 0,
+            temp: 0,
+        });
+        let direct = session.run(|db| {
+            db.initialize()?;
+            ingest::init_writer(db)
+        })?;
+        let stats = Stats::default();
+        let (send, recv) = mpsc::sync_channel(2);
+        let budget = Arc::new(Semaphore::new(2));
+        let (live, mut result) = oneshot::channel();
+        let (lost, disconnected) = oneshot::channel();
+        drop(disconnected);
+        for (id, reply) in [("a", lost), ("b", live)] {
+            let item = json!({"service":"demo","instance":"local","traceId":id,"rootSpanId":"s",
+                "spans":[{"spanId":"s","kind":"ENTRY","name":"root","component":"http",
+                          "startMicros":123,"durationMicros":3}]});
+            send.try_send(Work::Telemetry {
+                queued: Instant::now(),
+                items: vec![(Kind::Trace, item)],
+                budget: budget.clone().try_acquire_owned()?,
+                reply,
+            })
+            .unwrap();
+        }
+        drop(send);
+        stats.depth.store(2, Ordering::Relaxed);
+        run(session, recv, &stats, 2, direct, Duration::from_millis(1));
+        result.try_recv()??;
+        assert_eq!(budget.available_permits(), 2);
+        assert_eq!(stats.writes.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.telemetry_batches.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.committed_without_receiver.load(Ordering::Relaxed), 1);
+        Ok(())
     }
 }

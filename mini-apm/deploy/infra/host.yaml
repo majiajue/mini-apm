@@ -1,0 +1,41 @@
+receivers:
+  hostmetrics:
+    collection_interval: 30s
+    scrapers:
+      cpu:
+        metrics:
+          system.cpu.utilization:
+            enabled: true
+      memory: {}
+      filesystem: {}
+      disk: {}
+      network:
+        metrics:
+          system.network.connections:
+            enabled: false
+processors:
+  resource/type:
+    attributes:
+      - key: service.name
+        value: infra.host
+        action: upsert
+  filter/selected:
+    metrics:
+      include:
+        match_type: strict
+        metric_names:
+          - system.cpu.utilization
+          - system.memory.usage
+          - system.filesystem.usage
+          - system.disk.io
+          - system.disk.operations
+          - system.disk.operation_time
+          - system.network.io
+          - system.network.errors
+          - system.network.dropped
+service:
+  pipelines:
+    metrics:
+      receivers: [hostmetrics]
+      processors: [memory_limiter, filter/selected, resource/identity, resource/type, batch]
+      exporters: [otlphttp]

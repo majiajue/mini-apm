@@ -28,3 +28,8 @@ CREATE TABLE IF NOT EXISTS application_errors (
     PRIMARY KEY (trace_id, span_id, event_id)
 );
 CREATE INDEX IF NOT EXISTS idx_otlp_metrics_query ON otlp_metric_points(service, instance, timestamp_ms);
+CREATE TABLE IF NOT EXISTS alert_silences (
+    id VARCHAR PRIMARY KEY, service VARCHAR NOT NULL, instance VARCHAR,
+    reason VARCHAR NOT NULL, starts_ms BIGINT NOT NULL, ends_ms BIGINT NOT NULL,
+    created_ms BIGINT NOT NULL, cancelled_ms BIGINT
+);

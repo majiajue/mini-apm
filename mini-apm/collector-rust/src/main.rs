@@ -1,13 +1,25 @@
+mod alert_queue;
 mod alerts;
 mod analytics;
 mod audit;
 mod auth;
+mod database_alerts;
 mod db;
+mod host_io;
+mod host_process;
+mod host_sources;
 mod ingest;
+mod kafka;
 mod otlp;
 mod otlp_metrics;
+mod pools;
 mod queries;
+mod read_queue;
 mod redaction;
+mod redis;
+mod silences;
+mod slow_sql;
+mod timing;
 mod transport;
 mod writer;
 
@@ -33,7 +45,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use writer::Writer;
@@ -73,20 +85,22 @@ struct Intake {
     unavailable: AtomicU64,
 }
 
-// Admission happens before body collection. Only active decoders can buffer a body.
-struct DecodeGate {
+// Separate per-tenant gates bound decode and query work, including pending admissions.
+struct AdmissionGate {
     active: Arc<Semaphore>,
     waiting: Semaphore,
+    wait_capacity: usize,
     capacity: usize,
     waited: AtomicU64,
     rejected: AtomicU64,
 }
 
-impl DecodeGate {
-    fn new(capacity: usize) -> Self {
+impl AdmissionGate {
+    fn new(capacity: usize, wait_capacity: usize) -> Self {
         Self {
             active: Arc::new(Semaphore::new(capacity)),
-            waiting: Semaphore::new(capacity),
+            waiting: Semaphore::new(wait_capacity),
+            wait_capacity,
             capacity,
             waited: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -114,7 +128,7 @@ impl DecodeGate {
 
     fn status(&self) -> Value {
         json!({"capacity":self.capacity, "active":self.capacity-self.active.available_permits(),
-               "waiting":self.capacity-self.waiting.available_permits(),
+               "waitCapacity":self.wait_capacity, "waiting":self.wait_capacity-self.waiting.available_permits(),
                "waited":load(&self.waited), "rejected":load(&self.rejected)})
     }
 }
@@ -139,8 +153,11 @@ struct Collector {
     reader_rx: Mutex<mpsc::Receiver<Session>>,
     reader_tx: mpsc::Sender<Session>,
     read_connections: Arc<AtomicU64>,
-    decode: DecodeGate,
-    reads: Arc<Semaphore>,
+    decode: AdmissionGate,
+    reads: AdmissionGate,
+    trace_queue: Arc<read_queue::Pending>,
+    metric_queue: Arc<read_queue::Pending>,
+    large_responses: read_queue::LargeResponses,
     max_body: usize,
     started: i64,
     intake: Intake,
@@ -178,8 +195,11 @@ impl Collector {
             reader_rx: Mutex::new(reader_rx),
             reader_tx,
             read_connections,
-            decode: DecodeGate::new(workers),
-            reads: Arc::new(Semaphore::new(workers)),
+            decode: AdmissionGate::new(workers, workers),
+            reads: AdmissionGate::new(workers, (4 * workers).min(64)),
+            trace_queue: Arc::default(),
+            metric_queue: Arc::default(),
+            large_responses: read_queue::LargeResponses::new(),
             max_body,
             started: now(),
             intake: Intake::default(),
@@ -190,19 +210,22 @@ impl Collector {
         &self,
         query: impl FnOnce(Db<'_>) -> Result<Option<Value>> + Send + 'static,
     ) -> Api {
-        self.read_response(move |db| Ok(query(db)?.map(|value| Json(value).into_response())))
-            .await
+        let queued = Instant::now();
+        let permit = self.reads.acquire().await?;
+        self.read_admitted(queued, Arc::new(permit), move |db| {
+            Ok(query(db)?.map(|value| Json(value).into_response()))
+        })
+        .await?
+        .ok_or(ApiError::Missing)
     }
 
-    async fn read_response(
+    async fn read_admitted<T: Send + 'static>(
         &self,
-        query: impl FnOnce(Db<'_>) -> Result<Option<Response>> + Send + 'static,
-    ) -> Api {
-        let permit = self
-            .reads
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| ApiError::Busy)?;
+        queued: Instant,
+        permit: Arc<OwnedSemaphorePermit>,
+        query: impl FnOnce(Db<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let timing = self.writer.stats.timing.clone();
         let session = self
             .reader_rx
             .lock()
@@ -216,14 +239,11 @@ impl Collector {
         };
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let result = lease
-                .session
-                .as_mut()
-                .expect("active reader")
-                .run(query)
-                .map_err(storage)?;
-            drop(lease);
-            result.ok_or(ApiError::Missing)
+            timing.query_wait.record(queued.elapsed());
+            timing
+                .query_run
+                .measure(|| lease.session.as_mut().expect("active reader").run(query))
+                .map_err(storage)
         })
         .await
         .map_err(storage)?
@@ -363,14 +383,18 @@ async fn main() -> Result<()> {
             &app,
             Duration::from_secs(30),
             Duration::from_secs(30),
-            alerts::evaluate,
+            |app| async move { app.writer.alert(alerts::evaluate).await },
         ));
         if retention > 0 {
             jobs.push(schedule(
                 &app,
                 Duration::from_secs(60),
                 Duration::from_secs(3600),
-                move |db| purge(db, retention as i64),
+                move |app| async move {
+                    app.writer
+                        .action(move |db| purge(db, retention as i64))
+                        .await
+                },
             ));
         }
         collectors.insert(tenant.clone(), app);
@@ -402,12 +426,22 @@ async fn main() -> Result<()> {
             "/api/traces/{id}/spans/{span_id}/application-errors",
             get(application_errors),
         )
+        .route("/api/traces/{id}/spans/{span_id}/pod", get(span_pod))
+        .route("/api/pools/waits", get(pool_waits))
+        .route("/api/sql/groups", get(sql_groups))
+        .route("/api/sql/calls", get(sql_calls))
+        .route("/api/redis/calls", get(redis_calls))
         .route("/api/metrics", get(metrics))
         .route("/api/events", get(events))
         .route("/api/processes", get(processes))
         .route("/api/overview", get(overview))
         .route("/api/topology", get(topology))
         .route("/api/alerts", get(alerts_list))
+        .route(
+            "/api/alerts/silences",
+            get(silences_list).post(silence_create),
+        )
+        .route("/api/alerts/silences/{id}", delete(silence_cancel))
         .route("/api/alerts/rules", post(rule))
         .route("/api/alerts/rules/{id}", delete(delete_rule))
         .route("/api/alerts/ack/{id}", post(acknowledge))
@@ -452,19 +486,18 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn schedule(
+fn schedule<F: Future<Output = Result<Value>> + Send>(
     app: &App,
     initial: Duration,
     period: Duration,
-    work: impl Fn(Db<'_>) -> Result<Value> + Copy + Send + 'static,
+    work: impl Fn(App) -> F + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
     let app = Arc::downgrade(app);
     tokio::spawn(async move {
         tokio::time::sleep(initial).await;
         loop {
             let Some(app) = app.upgrade() else { break };
-            let _ = app.writer.action(work).await;
-            drop(app);
+            let _ = work(app).await;
             tokio::time::sleep(period).await;
         }
     })
@@ -507,25 +540,74 @@ async fn receive(app: &App, kind: Kind, request: Request) -> Api {
         .get(header::CONTENT_ENCODING)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("gzip"));
-    let max = app.max_body;
+    let batching = !app.backend.remote() && matches!(kind, Kind::Trace);
+    let version = request.headers().get("x-mini-trace-batch");
+    let batch = version.is_some();
+    let unsupported = version.is_some_and(|v| !batching || v != "1");
+    let max = if batch {
+        app.max_body.min(256 * 1024)
+    } else {
+        app.max_body
+    };
+    // Consume the bounded body before rejecting the version so HTTP/1 clients
+    // can reuse the connection for the single-payload fallback.
     let bytes = wire_body(request, gzip, max).await?;
-    let (node, size) = tokio::task::spawn_blocking(move || {
+    if unsupported {
+        return Err(ApiError::Bad("unsupported trace batch".into()));
+    }
+    let (items, size) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let invalid = || ApiError::Bad("bad telemetry payload".into());
         let body = decode_body(&bytes, gzip, max)?;
-        let node = serde_json::from_slice(&body).map_err(|_| invalid())?;
+        let mut node: Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
+        if batch {
+            let nodes = node
+                .as_array_mut()
+                .filter(|items| (2..=64).contains(&items.len()))
+                .ok_or_else(invalid)?;
+            for trace in nodes {
+                ingest::validate(Kind::Trace, trace).map_err(|_| invalid())?;
+                slow_sql::prepare(trace);
+            }
+            let size = ingest::normalized_size(body.len(), [&node]).map_err(storage)?;
+            let Value::Array(traces) = node else {
+                unreachable!()
+            };
+            return Ok((
+                traces
+                    .into_iter()
+                    .map(|trace| (Kind::Trace, trace))
+                    .collect(),
+                size,
+            ));
+        }
         ingest::validate(kind, &node).map_err(|_| invalid())?;
+        let size = if matches!(kind, Kind::Trace) && slow_sql::prepare(&mut node) {
+            ingest::normalized_size(body.len(), [&node]).map_err(storage)?
+        } else {
+            body.len()
+        };
         let node = if let Kind::ApplicationErrors = kind {
             redaction::application_batch(&node)
         } else {
             node
         };
-        Ok((node, body.len()))
+        Ok((vec![(kind, node)], size))
     })
     .await
     .map_err(storage)??;
-    app.writer.submit(kind, node, size).await.map_err(storage)?;
-    Ok("ok".into_response())
+    if size > app.writer.bytes {
+        return Err(ApiError::Limit);
+    }
+    app.writer
+        .submit_batch(items, size)
+        .await
+        .map_err(storage)?;
+    if batching {
+        Ok(([("x-mini-trace-batch", "1")], "ok").into_response())
+    } else {
+        Ok("ok".into_response())
+    }
 }
 async fn wire_body(
     request: Request,
@@ -575,11 +657,34 @@ fn decode_body(
 }
 async fn trace_list(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     let filter = queries::trace_filter(&q).map_err(bad)?;
-    app.read(move |db| queries::traces(db, filter).map(Some))
+    app.trace_queue
+        .execute(
+            &app,
+            q,
+            move |db| queries::traces(db, filter),
+            |page| Ok(serde_json::to_vec(&page)?),
+        )
         .await
 }
 async fn trace(Extension(app): Extension<App>, ParamPath(id): ParamPath<String>) -> Api {
     app.read(move |db| queries::trace(db, &id)).await
+}
+async fn span_pod(
+    Extension(app): Extension<App>,
+    ParamPath((id, span)): ParamPath<(String, String)>,
+    Query(q): Query<queries::Query>,
+) -> Api {
+    if !ingest::hex_id(&id, 32) || !ingest::hex_id(&span, 16) {
+        return Err(ApiError::Bad("invalid trace or span ID".into()));
+    }
+    let service = queries::option(&q, "service")
+        .ok_or_else(|| ApiError::Bad("service required".into()))?
+        .to_owned();
+    let instance = queries::option(&q, "instance")
+        .ok_or_else(|| ApiError::Bad("instance required".into()))?
+        .to_owned();
+    app.read(move |db| queries::span_pod(db, &id, &span, &service, &instance))
+        .await
 }
 async fn request_logs(
     Extension(app): Extension<App>,
@@ -601,23 +706,99 @@ async fn application_errors(
     app.read(move |db| queries::application_errors(db, &id, &span_id).map(Some))
         .await
 }
+async fn pool_waits(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
+    let waits = pools::Waits::parse(&q).map_err(bad)?;
+    app.read(move |db| waits.load(db).map(Some)).await
+}
+async fn sql_groups(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
+    let groups = slow_sql::Groups::parse(&q).map_err(bad)?;
+    app.read(move |db| groups.load(db).map(Some)).await
+}
+async fn sql_calls(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
+    let calls = slow_sql::Calls::parse(&q).map_err(bad)?;
+    app.read(move |db| calls.load(db).map(Some)).await
+}
+async fn redis_calls(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
+    let (from, to) = queries::time_window(&q).map_err(bad)?;
+    let instance = queries::option(&q, "instance")
+        .ok_or_else(|| ApiError::Bad("instance required".into()))?
+        .to_owned();
+    app.read(move |db| redis::calls(db, &instance, from, to).map(Some))
+        .await
+}
 async fn metrics(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
+    if matches!(
+        queries::option(&q, "view"),
+        Some("hostProcesses" | "processHost")
+    ) {
+        let window = host_process::Window::parse(&q).map_err(bad)?;
+        return app.read(move |db| window.load(db).map(Some)).await;
+    }
+    if queries::option(&q, "view") == Some("hostSources") {
+        let (from, to) = queries::time_window(&q).map_err(bad)?;
+        if from < 0 || queries::option(&q, "service").is_some_and(|s| s != "infra.host") {
+            return Err(ApiError::Bad(
+                "hostSources requires infra.host and a non-negative window".into(),
+            ));
+        }
+        let instance = queries::option(&q, "instance")
+            .ok_or_else(|| ApiError::Bad("instance required".into()))?
+            .to_owned();
+        return app
+            .read(move |db| host_sources::window(db, &instance, from, to, now()).map(Some))
+            .await;
+    }
+    if queries::option(&q, "view") == Some("hostIO") {
+        let window = host_io::Window::parse(&q).map_err(bad)?;
+        return app.read(move |db| window.load(db).map(Some)).await;
+    }
+    if queries::option(&q, "view") == Some("kafka") {
+        let window = kafka::Window::parse(&q).map_err(bad)?;
+        return app.read(move |db| window.load(db).map(Some)).await;
+    }
+    if queries::option(&q, "view") == Some("redis") {
+        let (from, to) = queries::time_window(&q).map_err(bad)?;
+        let instance = queries::option(&q, "instance")
+            .ok_or_else(|| ApiError::Bad("instance required".into()))?
+            .to_owned();
+        return app
+            .read(move |db| redis::window(db, &instance, from, to).map(Some))
+            .await;
+    }
     let (service, filter) = queries::metrics_filter(&q).map_err(bad)?;
-    app.read_response(move |db| {
-        let body = queries::metrics(db, service, filter)?;
-        Ok(Some(
-            ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
-        ))
-    })
-    .await
+    app.metric_queue
+        .execute(
+            &app,
+            q,
+            move |db| db.strings(&filter.sql, &filter.params),
+            move |rows| queries::encode_metrics(service, rows, filter.limit),
+        )
+        .await
 }
 async fn events(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     let limit = queries::number(&q, "limit").ok().flatten().unwrap_or(100);
     app.read(move |db| queries::events(db, limit).map(Some))
         .await
 }
-async fn processes(Extension(app): Extension<App>) -> Api {
-    app.read(|db| queries::processes(db).map(Some)).await
+async fn processes(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
+    match queries::option(&q, "view") {
+        Some("services") => app.read(|db| queries::service_names(db).map(Some)).await,
+        Some("detail") => {
+            let service = queries::option(&q, "service")
+                .ok_or_else(|| ApiError::Bad("service required".into()))?
+                .to_owned();
+            app.read(move |db| {
+                queries::process_detail(db, &service, queries::option(&q, "instance")).map(Some)
+            })
+            .await
+        }
+        Some("infrastructure" | "directory" | "instances") => {
+            let filter = queries::process_filter(&q).map_err(bad)?;
+            app.read(move |db| queries::process_page(db, filter).map(Some))
+                .await
+        }
+        _ => app.read(|db| queries::processes(db).map(Some)).await,
+    }
 }
 async fn overview(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     let (from, to) = queries::time_window(&q).map_err(bad)?;
@@ -631,17 +812,95 @@ async fn topology(Extension(app): Extension<App>, Query(q): Query<queries::Query
 }
 async fn alerts_list(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     let limit = queries::limit(&q, 100, 1, 500).map_err(bad)?;
+    if queries::option(&q, "view") == Some("badge") {
+        return app.read(|db| alerts::badge(db).map(Some)).await;
+    }
+    if queries::option(&q, "view") == Some("escalations") {
+        let request = silences::Escalations::parse(&q).map_err(bad)?;
+        let tenant = app.tenant.clone();
+        return app
+            .read(move |db| request.load(db, &tenant, now()).map(Some))
+            .await;
+    }
+    if queries::option(&q, "view") == Some("changes") {
+        let (from, to) = queries::time_window(&q).map_err(bad)?;
+        let tenant = app.tenant.clone();
+        return app
+            .read(move |db| {
+                let feed = if queries::option(&q, "delivery") == Some("1") {
+                    silences::notifications
+                } else {
+                    alerts::changes
+                };
+                feed(
+                    db,
+                    &tenant,
+                    from,
+                    to,
+                    queries::option(&q, "after").unwrap_or(""),
+                    limit,
+                )
+                .map(Some)
+            })
+            .await;
+    }
     alerts::validate_status(queries::option(&q, "status")).map_err(bad)?;
+    let page = alerts::RulePage::parse(&q).map_err(bad)?;
     app.read(move |db| {
-        alerts::list(
+        alerts::list_page(
             db,
             limit,
             queries::option(&q, "status"),
             queries::option(&q, "before"),
+            page,
         )
         .map(Some)
     })
     .await
+}
+async fn silences_list(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
+    let limit = queries::limit(&q, 25, 1, 100).map_err(bad)?;
+    app.read(move |db| {
+        silences::list(
+            db,
+            queries::option(&q, "history") == Some("1"),
+            queries::option(&q, "after").unwrap_or(""),
+            limit,
+            now(),
+        )
+        .map(Some)
+    })
+    .await
+}
+async fn silence_create(Extension(app): Extension<App>, body: Body) -> Api {
+    let bytes = to_bytes(body, 8192).await.map_err(|_| ApiError::Limit)?;
+    let window: silences::Window = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::Bad("invalid maintenance window".into()))?;
+    window.validate(now()).map_err(bad)?;
+    let result = app
+        .writer
+        .alert(move |db| window.create(db, now()))
+        .await
+        .map_err(storage)?;
+    let status = if result["conflict"] == true {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(result)).into_response())
+}
+async fn silence_cancel(Extension(app): Extension<App>, ParamPath(id): ParamPath<String>) -> Api {
+    let result = app
+        .writer
+        .alert(move |db| silences::cancel(db, &id, now()))
+        .await
+        .map_err(storage)?;
+    let status = if result["cancelled"] == true {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    Ok((status, Json(result)).into_response())
 }
 async fn rule(Extension(app): Extension<App>, body: Body) -> Api {
     let bytes = to_bytes(body, 65_536).await.map_err(|_| ApiError::Limit)?;
@@ -649,7 +908,7 @@ async fn rule(Extension(app): Extension<App>, body: Body) -> Api {
     let rule = alerts::Rule::parse(&body).map_err(bad)?;
     Ok(Json(
         app.writer
-            .action(move |db| alerts::upsert(db, rule))
+            .alert(move |db| alerts::upsert(db, rule))
             .await
             .map_err(storage)?,
     )
@@ -658,7 +917,7 @@ async fn rule(Extension(app): Extension<App>, body: Body) -> Api {
 async fn delete_rule(Extension(app): Extension<App>, ParamPath(id): ParamPath<String>) -> Api {
     let result = app
         .writer
-        .action(move |db| alerts::delete(db, &id))
+        .alert(move |db| alerts::delete(db, &id))
         .await
         .map_err(storage)?;
     Ok((
@@ -674,7 +933,7 @@ async fn delete_rule(Extension(app): Extension<App>, ParamPath(id): ParamPath<St
 async fn acknowledge(Extension(app): Extension<App>, ParamPath(id): ParamPath<String>) -> Api {
     let result = app
         .writer
-        .action(move |db| alerts::acknowledge(db, &id))
+        .alert(move |db| alerts::acknowledge(db, &id))
         .await
         .map_err(storage)?;
     Ok((
@@ -688,7 +947,7 @@ async fn acknowledge(Extension(app): Extension<App>, ParamPath(id): ParamPath<St
         .into_response())
 }
 async fn evaluate(Extension(app): Extension<App>) -> Api {
-    Ok(Json(app.writer.action(alerts::evaluate).await.map_err(storage)?).into_response())
+    Ok(Json(app.writer.alert(alerts::evaluate).await.map_err(storage)?).into_response())
 }
 fn purge(db: Db<'_>, hours: i64) -> Result<Value> {
     let cutoff = now() - hours * 3_600_000;
@@ -722,36 +981,64 @@ async fn purge_route(Extension(app): Extension<App>, Query(q): Query<queries::Qu
     )
     .into_response())
 }
-async fn status(Extension(app): Extension<App>) -> Api {
-    let state = app.clone();
-    app.read(move |db| {
-        let stats=&state.writer.stats;
-        let intake=&state.intake;
-        let path=state.backend.path();
-        let mut data=json!({
-            "engine":"DuckDB","collector":"rust","tenant":state.tenant.as_ref(),"backend":if state.backend.remote() {"quack"} else {"embedded"},
-            "file":path.and_then(|p|p.file_name()).map(|p|p.to_string_lossy()).unwrap_or("remote".into()),
-            "fileSizeBytes":path.map(|p|std::fs::metadata(p).map(|m|m.len()).unwrap_or(0)),
-            "decode":state.decode.status(),"counts":queries::counts(db)?,"queueDepth":load(&stats.depth),"totalWrites":load(&stats.writes),
-            "queueDepthPeak":load(&stats.depth_peak),"queueBytesPeak":load(&stats.bytes_peak),
-            "failedWrites":load(&stats.failed),"uptimeMs":now().saturating_sub(state.started),
-            "queueCapacity":state.writer.limit,"writeBatchSize":state.writer.batch,"writeFlushMs":state.writer.flush,
-            "queueBytes":state.writer.used_bytes(),"queueByteCapacity":state.writer.bytes,
-            "committedBatches":load(&stats.success),"rolledBackBatches":load(&stats.rollback),"rejectedWrites":load(&stats.rejected),
-            "ingest":{"accepted":load(&intake.accepted),"invalidPayload":load(&intake.invalid),
-                      "payloadTooLarge":load(&intake.oversized),"storageUnavailable":load(&intake.unavailable)}
-        });
-        if let Some(path)=path {
-            let mut wal=path.as_os_str().to_os_string();
-            wal.push(".wal");
-            data["walSizeBytes"]=json!(std::fs::metadata(wal).map(|m|m.len()).unwrap_or(0));
-        } else {
-            data["quackReadConnections"]=json!(load(&state.read_connections));
-            data["quackWriteConnections"]=json!(load(&state.writer.connections));
-            data["quackTelemetryBatches"]=json!(load(&stats.telemetry_batches));
+async fn status(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
+    match queries::option(&q, "light") {
+        Some("true") => Ok(Json(runtime_status(&app, true)).into_response()),
+        None | Some("false") => {
+            let state = app.clone();
+            app.read(move |db| {
+                let mut data = runtime_status(&state, false);
+                data["counts"] = queries::counts(db)?;
+                Ok(Some(data))
+            })
+            .await
         }
-        Ok(Some(data))
-    }).await
+        _ => Err(ApiError::Bad("invalid light".into())),
+    }
+}
+
+// Queue monitoring must still work when all DuckDB readers are occupied.
+fn runtime_status(state: &Collector, light: bool) -> Value {
+    let stats = &state.writer.stats;
+    let intake = &state.intake;
+    let path = state.backend.path();
+    let mut data = json!({
+        "engine":"DuckDB","collector":"rust","tenant":state.tenant.as_ref(),"backend":if state.backend.remote() {"quack"} else {"embedded"},
+        "file":path.and_then(|p|p.file_name()).map(|p|p.to_string_lossy()).unwrap_or("remote".into()),
+        "decode":state.decode.status(),"queryAdmission":state.reads.status(),"queueDepth":load(&stats.depth),"totalWrites":load(&stats.writes),
+        "alertExecution":state.writer.alert_status(),"telemetryBatches":load(&stats.telemetry_batches),
+        "traceAppendBatches":load(&stats.trace_appends),"traceFallbackBatches":load(&stats.trace_fallbacks),
+        "telemetryTiming":{"lastWaitUs":load(&stats.last_batch_wait_us),"maxWaitUs":load(&stats.max_batch_wait_us),
+                           "lastRunUs":load(&stats.last_batch_run_us),"maxRunUs":load(&stats.max_batch_run_us)},
+        "committedWithoutReceiver":load(&stats.committed_without_receiver),
+        "storageTiming":stats.timing.status(),
+        "largeResponses":state.large_responses.status(),
+        "queryCoalescing":{"traceLists":state.trace_queue.status(),"metrics":state.metric_queue.status()},
+        "queueDepthPeak":load(&stats.depth_peak),"queueBytesPeak":load(&stats.bytes_peak),
+        "failedWrites":load(&stats.failed),"uptimeMs":now().saturating_sub(state.started),
+        "queueCapacity":state.writer.limit,"writeBatchSize":state.writer.batch,"writeFlushMs":state.writer.flush,
+        "queueBytes":state.writer.used_bytes(),"queueByteCapacity":state.writer.bytes,
+        "committedBatches":load(&stats.success),"rolledBackBatches":load(&stats.rollback),"rejectedWrites":load(&stats.rejected),
+        "ingest":{"accepted":load(&intake.accepted),"invalidPayload":load(&intake.invalid),
+                  "payloadTooLarge":load(&intake.oversized),"storageUnavailable":load(&intake.unavailable)}
+    });
+    if let Some(path) = path {
+        if light {
+            return data;
+        }
+        data["fileSizeBytes"] = json!(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push(".wal");
+        data["walSizeBytes"] = json!(std::fs::metadata(wal).map(|m| m.len()).unwrap_or(0));
+    } else {
+        if !light {
+            data["fileSizeBytes"] = Value::Null;
+        }
+        data["quackReadConnections"] = json!(load(&state.read_connections));
+        data["quackWriteConnections"] = json!(load(&state.writer.connections));
+        data["quackTelemetryBatches"] = json!(load(&stats.telemetry_batches));
+    }
+    data
 }
 
 #[cfg(test)]
@@ -759,8 +1046,27 @@ mod decode_tests {
     use super::*;
 
     #[tokio::test]
+    async fn query_admission_drains_queued_requests_without_more_active_readers() {
+        let gate = AdmissionGate::new(1, 2);
+        let mut active = Some(gate.acquire().await.unwrap());
+        let wait = || async {
+            let permit = gate.acquire().await.unwrap();
+            assert_eq!(gate.status()["active"], 1);
+            drop(permit);
+        };
+        tokio::join!(biased; wait(), wait(), async {
+            assert_eq!(gate.status()["waiting"],2);
+            assert!(matches!(gate.acquire().await,Err(ApiError::Busy)));
+            drop(active.take());
+        });
+        assert_eq!(gate.status()["waiting"], 0);
+        assert_eq!(gate.status()["waited"], 2);
+        assert_eq!(gate.status()["active"], 0);
+    }
+
+    #[tokio::test]
     async fn decode_wait_is_bounded_and_releases_capacity_on_cancel_and_timeout() {
-        let gate = DecodeGate::new(1);
+        let gate = AdmissionGate::new(1, 1);
         let active = gate.acquire().await.unwrap();
         let mut waiter = Box::pin(gate.acquire());
         tokio::select! {

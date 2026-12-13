@@ -1,5 +1,6 @@
 package mini.apm.agent;
 
+import mini.apm.agent.trace.Tracer;
 import mini.apm.agent.util.Ids;
 
 import java.lang.management.ClassLoadingMXBean;
@@ -21,6 +22,8 @@ final class MetricsCollector {
     private final AgentConfig cfg;
     private final Exporter exporter;
     private ScheduledExecutorService sched;
+    private long reportedDrops;
+    private long nextWarning;
 
     MetricsCollector(AgentConfig cfg, Exporter exporter) {
         this.cfg = cfg;
@@ -98,6 +101,25 @@ final class MetricsCollector {
             }
         }
 
+        ExportBuffer.Stats stats = exporter.stats();
+        metric(b, false, "agent.export.batched.traces", exporter.batchedTraces());
+        metric(b, false, "agent.export.pending", stats.pending());
+        metric(b, false, "agent.export.bytes", stats.bytes());
+        metric(b, false, "agent.export.peak.bytes", stats.peakBytes());
+        metric(b, false, "agent.export.limit.bytes", cfg.queueBytes());
+        metric(b, false, "agent.trace.truncated", Tracer.truncatedTraces());
+        metric(b, false, "agent.trace.dropped.spans", Tracer.droppedSpans());
+        metric(b, false, "agent.export.dropped.capacity", stats.capacityDrops());
+        metric(b, false, "agent.export.dropped.oversize", stats.oversizeDrops());
+        metric(b, false, "agent.export.dropped.send", stats.sendDrops());
+        long now = System.currentTimeMillis();
+        if (stats.dropped() > reportedDrops && now >= nextWarning) {
+            reportedDrops = stats.dropped();
+            nextWarning = now + 30000;
+            SimpleLog.warn("export drops: capacity=" + stats.capacityDrops() + ", oversize="
+                    + stats.oversizeDrops() + ", send=" + stats.sendDrops() + ", pendingBytes=" + stats.bytes());
+        }
+        HikariPools.snapshot(b);
         b.append("]}");
         return b.toString();
     }
@@ -117,7 +139,7 @@ final class MetricsCollector {
         return false;
     }
 
-    private static boolean metric(StringBuilder b, boolean first, String name, long value,
+    static boolean metric(StringBuilder b, boolean first, String name, long value,
                                   String labelKey, String labelValue) {
         if (!first) {
             b.append(',');

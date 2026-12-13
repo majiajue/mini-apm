@@ -1,6 +1,6 @@
 # mini-apm 设计文档（本地验证版）
 
-> v0.6。M0–M4、M7、M8 已完成并通过本地验证；M5、M6 待实施；M9-1/M9-2（DuckDB 依赖与持久化实现）已完成并通过真实请求和重启恢复验证，本机源码已有 M9-3 迁移/查询和 M9-4 页面，完整验收待补。实施进度以 `progress.md` 为准。v0.2 增加多语言支持，v0.3 确定 DuckDB 存储和链路页面升级方案，v0.4 补充跨服务链路聚合、JVM/多运行时指标和进程联动展示设计，v0.5 按参考界面明确 Call Tree/Call Map 与节点工作区布局。v0.6 增加第 12 节告警事件生命周期。
+> v0.6。M0–M4、M7、M8 已完成并通过本地验证；M5 容错已验证，开销仍在验收，M6 待实施；M9-1/M9-2（DuckDB 依赖与持久化实现）已完成并通过真实请求和重启恢复验证，本机源码已有 M9-3 迁移/查询和 M9-4 页面，完整验收待补。实施进度以 `progress.md` 为准。v0.2 增加多语言支持，v0.3 确定 DuckDB 存储和链路页面升级方案，v0.4 补充跨服务链路聚合、JVM/多运行时指标和进程联动展示设计，v0.5 按参考界面明确 Call Tree/Call Map 与节点工作区布局。v0.6 增加第 12 节告警事件生命周期。
 
 ## 1. 目标
 
@@ -133,7 +133,8 @@ protected void service(ServletRequest req, ServletResponse res) {
 | 类型 | 目标 | 采集内容 |
 |---|---|---|
 | HTTP 入口 | Tomcat `StandardEngineValve.invoke`，通用入口为 `jakarta.servlet.http.HttpServlet.service` | URL、方法、同步响应状态码、耗时、异常和 `traceparent` |
-| JDBC | H2 的 `JdbcPreparedStatement` 和 `JdbcStatement` 的 `execute*` 方法（MySQL 驱动可选） | SQL 文本、绑定参数、耗时、影响行数、异常、数据库地址 |
+| JDBC | H2、PostgreSQL 和 MySQL 驱动中已列入 Pointcuts 的 Statement 和 PreparedStatement 方法 | SQL 模板摘要、耗时、影响行数、错误状态、驱动类型和可选实例别名，见第 11.7.7–11.7.8 节 |
+| HikariCP（可选） | `com.zaxxer.hikari.pool.HikariPool.getConnection(long)` | 连接池采样与获取统计，仅慢获取和失败创建链路节点，见第 11.8.6 节 |
 | HTTP 出口 | `sun.net.www.protocol.http.HttpURLConnection` 的 `getInputStream` 和 `getOutputStream`，与博睿增强的是同一个类 | URL、方法、状态码、耗时、异常；连接前注入 `traceparent` |
 
 JDBC 第一期不统计查询返回的行数，那需要包装 `ResultSet`，放到扩展里。
@@ -144,11 +145,14 @@ Tomcat 在请求级 Valve 完成时收集同步响应状态，覆盖 Servlet 抛
 
 ### 5.4 调用上下文与采样
 
-- 每个线程一个 span 栈。入口压栈，出口弹栈；入口 span 结束时整条调用链完成。
+- Java 同步请求按线程维护当前节点和调用方引用。节点按进入顺序加入同一张列表，根节点结束时清理线程上下文。按列表顺序写出 JSON，避免深链递归。ID 用 JDK 17 HexFormat 固定宽度编码，标签按插入顺序更新同名值。
+- 每个 Java 本地请求最多记录 `trace.max.spans` 个节点，默认 256，根节点计入。JDBC、HTTP、HikariCP 共用限额。达到上限后省略新节点，未创建 HTTP EXIT 时探针不注入新的父 ID。HTTP 方法和 URL 分别最多记录 64 和 4096 个 UTF-16 代码单元。
+- 采样命中后，按单条可用的 UTF-8 字节上限为截断标记和闭合符预留 128 字节。超过限制时保留根和可完整写出的节点前缀，根标签 `mini_apm.spans.dropped` 标记合计省略数，`mini_apm.spans.limit` 记录节点上限。截断可能使下游缺失上游出口，根本身过大或队列容量不足时仍可整条丢弃。
 - traceId 是 32 位十六进制，spanId 是 16 位。
 - 跨进程用 W3C 的 `traceparent` 头，入口提取，出口注入；下游的直接父节点是本次 EXIT span，不是调用方的 ENTRY span。
 - Java、Node.js、Python 都以“单调钟 + 启动偏移”生成 epoch 微秒时间戳，共用瀑布图时间轴，同时避免系统校时影响耗时。Java 在启动时用 `Instant.now()` 和单调钟取样区间的中点校准偏移。
-- 同一 `HttpURLConnection` 内重入 `getInputStream()` 时不重复创建出口 span；埋点处理期间启用重入抑制，避免读取状态码形成递归。
+- Servlet 入口通过 `ClassValue` 按实际请求类缓存方法句柄，按方法名和参数类型查找 HTTP 方法、路径、父 ID、请求属性与异步状态，不链接应用的 Servlet API。属性访问失败时单独降级。HTTP 出口直接调用 JDK 的 `HttpURLConnection`，已连接的请求无法再注入请求头时仍记录出口耗时。
+- 同一同步请求中的 JDK HTTP 连接按弱引用关联到出口。第一次 `getOutputStream()` 前创建 EXIT 并注入父 ID，返回输出流后业务仍在原调用上下文中。读取响应时复用该 EXIT，重复取流不重复创建节点。未读响应时不强制获取状态码，在入口结束时标 `mini_apm.incomplete`。没有写入的连接在首次读时创建 EXIT。导出和读取状态码期间抑制重入。[写入出口验收](production-ingest.md#java-http-请求体与链路传播)
 - 采样在入口 span 结束时决定：错误或耗时超过 `slow.threshold.ms` 的全部保留，其余按 `sampling.rate` 抽取。这对应博睿 `traceMode` 的 THRESHOLD 和 SAMPLE 两种模式。
 
 ### 5.5 指标与事件
@@ -169,9 +173,11 @@ Tomcat 在请求级 Valve 完成时收集同步响应状态，覆盖 Servlet 抛
 
 ### 5.6 缓冲与导出
 
-- 进程内有界队列，默认 8192 条，满了丢弃并计数，不阻塞业务线程。
-- 导出线程每 `flush.interval.ms`（默认 5 秒）或攒够 `batch.size`（默认 200 条）发一次。
-- 发送失败按指数退避重试，超过次数后丢弃并计数。
+- Java 探针按条数和未压缩 UTF-8 字节数限制待导出的数据。默认 8192 条，字节上限按最大堆的 1/32 取值，最低 256 KiB，最高 8 MiB。编码前先预留额度，等待、已取出、正在发送和重试中的报文共用额度，完成后逐条释放。单条不超过 1 MiB 和队列字节上限两者中的较小值。额度只覆盖报文，不含采集中的 Span、构造 JSON 的临时对象、压缩和网络开销。
+- 为根 Span 命中错误或慢请求条件的链路预留 1/8 的字节和条数（向下取整）。普通链路及其他上报只可使用剩余部分。单队列按入队顺序发送，满时新报文会被丢弃并计数，不等待空位。错误和慢请求仍受总容量、单条大小、发送失败和停机期限限制。
+- 单个后台线程收到报文即唤醒，空闲时按 `flush.interval.ms` 的一半检查。一次最多取 `batch.size` 条，默认 200，收到支持合批的响应后，将相邻链路压入同一个 gzip 流。默认不等待凑批。可设置 `trace.batch.wait.ms`，从第一条入队起限时等待。错误、慢请求、其他报文、半满或关闭提前唤醒导出线程。非链路报文仍逐条发送。重试复用压缩结果。最多发送 3 次，前两次失败后分别等待 200 和 400 ms，耗尽后再等 600 ms 才处理下条。停机封闭入口，后台线程尽力发送，关闭钩子最多等待导出线程 1500 ms，超期不保证送达。
+- 业务线程不写队列压力日志。指标线程提供计数，最多每 30 秒打印一次新增丢弃的汇总。参见[探针内存与断连验收](production-ingest.md#java-探针内存与断连验收)。反射缓存用 `ClassValue` 按实际类隔离命中和未命中，避免热部署时复用旧应用的方法和字段。HTTP 出口读取状态码后即解除 Span 对连接的引用。
+- Rust 内嵌收集端在 `POST /v1/traces` 成功后返回 `X-Mini-Trace-Batch: 1`。Java 仅在收到声明后使用同名请求头发送 2–64 条链路的 JSON 数组，解压后最多 256 KiB。每条独立校验、SQL 归一化，队列按原文和归一化后的较大值计费。整批进入既有租户写事务。Java 收集端、旧服务和 Quack 默认接收单条。降级和错误处理见[协议说明](production-ingest.md#java-探针内存与断连验收)。
 - 探针依赖只有 ASM。配置用 properties 格式，序列化用自写的小型 JSON 写出器。
 
 ### 5.7 收集端
@@ -212,10 +218,14 @@ Tomcat 在请求级 Valve 完成时收集同步响应状态，覆盖 Servlet 抛
 
 | 语言 | 注入方式 | 入口埋点 | 出口埋点 | 上下文 |
 |---|---|---|---|---|
-| Node.js | 代码首行 `require('mininode')` 或 `NODE_OPTIONS=--require`（对齐 loader 统一注入的思路） | 包裹 `http.createServer` 的 listener | 包裹 `http/https.request` | `AsyncLocalStorage` |
-| Python | `PYTHONPATH` 指向探针目录，`sitecustomize.py` 自动加载 | 包裹 `BaseHTTPRequestHandler.handle_one_request` 和 `send_response` | 包裹 `http.client.HTTPConnection.request/getresponse`（urllib 底层同路） | `threading.local` |
+| Node.js | 代码首行 `require('mininode')` 或 `NODE_OPTIONS=--require`（对齐 loader 统一注入的思路） | 包裹 `http.createServer` 的 listener | 包裹 `http/https.request`、`get` 与原生全局 `fetch` | `AsyncLocalStorage` |
+| Python | `PYTHONPATH` 指向探针目录，`sitecustomize.py` 自动加载 | 包裹 `BaseHTTPRequestHandler.handle_one_request`、`parse_request` 和 `send_response`，ASGI 3 可选 `TraceMiddleware` | 包裹 `http.client.HTTPConnection.request/getresponse`（含 urllib），可选 HTTPX 异步传输层 | `ContextVar` |
 
-两者都实现：traceparent 提取/注入、采样（先全采）、进程注册（`language` 字段区分）、基础运行时指标（堆内存、CPU、线程数）、5 秒批量 gzip 上报。导出请求自身带重入保护，不会被自己的埋点捕获。
+每个本地 HTTP 入口独立组装一个报文。即使上游已传入父 ID，也始终以当前 ENTRY 作为本地根。相同 traceId 的多次入口不会相互合并。Python 在成功解析本次请求头后提取父 ID，连接关闭时不生成空请求。HTTP 出口注入对应 EXIT 的 ID，入口结束时仍在执行的出口标为 `mini_apm.incomplete`。入口外的 HTTP 请求沿用独立 EXIT。采样在根完成时决定，默认全采，根出错或达到慢阈值时保留。每个本地请求默认最多 256 个节点，超过后不再为后续出口创建节点或注入新父 ID。按字节裁剪也可能造成跨服务链路不全。
+
+ASGI 中间件只处理 HTTP，按协程保存请求上下文。线程池复制上下文时，共用一份有锁的节点列表。入口结束后释放列表，延迟执行的出口不会继续挂载。只记录应用成功发送的状态码，响应不完整或异常离开时标错。异常栈限最后 32 帧函数名与行号。Fetch 按一次调用计时，HTTPX 按一次传输计时，到响应头返回为止，不额外读取流。三条新增路径省略查询串。[异步接入与覆盖范围](production-ingest.md#nodejs-fetch-与-python-asgi)
+
+两个探针使用同一组队列配置和指标名。每进程单路后台导出，未完成的原始 JSON 共用 8192 条和 2 MiB 的默认额度，普通报文最多使用各自额度的 7/8。Node.js 使用异步 gzip 和独立连接池，Python 使用守护线程，进程注册和运行时指标也通过队列发送。默认每 5 秒生成指标，链路无需等待指标定时器。支持与内嵌 Rust 端协商合批、失败重试和协议回退。见[多语言队列配置和验收](production-ingest.md#多语言探针队列与断连验收)。
 
 远期：.NET 用 `DOTNET_STARTUP_HOOKS` 加 `EventListener` 订阅 `HttpHandlerDiagnosticListener` 与 `Microsoft.AspNetCore.Hosting` 事件源，可做到零织入；Go 需要 eBPF 或编译期注入，等 M6 在 WSL 里完成后再评估。
 
@@ -252,7 +262,10 @@ Tomcat 在请求级 Valve 完成时收集同步响应状态，覆盖 Servlet 抛
 | `collector.url` | `http://127.0.0.1:7070` | 收集端地址 |
 | `sampling.rate` | `1.0` | 采样率 |
 | `slow.threshold.ms` | `800` | 慢请求阈值，超过则必留 |
-| `metric.interval.ms`、`flush.interval.ms`、`batch.size`、`queue.capacity` | 5000、5000、200、8192 | 节奏与容量 |
+| `metric.interval.ms`、`flush.interval.ms`、`batch.size`、`queue.capacity` | 5000、5000、200、8192 | 采集、空闲检查、每次取出条数（1–1000）与总条数（1–65536） |
+| `trace.max.spans` | 256 | Java 每个本地请求的节点上限，含根，限制到 1–1024 |
+| `trace.batch.wait.ms` | 0 | Java 合批额外等待上限，毫秒，限制到 0–100，仅协商成功后启用 |
+| `queue.bytes` | 0 | Java 自动按堆规划，正数可调低，最低 65536 字节 |
 | `dump.dir` | 空 | 填目录则落盘增强后的 class |
 | `pointcut.http-server`、`pointcut.jdbc`、`pointcut.http-client` | `true` | 埋点开关 |
 
@@ -295,6 +308,8 @@ mini-apm/
 | M6 Linux 自动注入 | 在 WSL 里复刻 LD_PRELOAD loader | 见下 | 不带 `-javaagent` 启动也能加载探针；`java -version` 和 `javac` 不被注入 |
 | M7 Node.js 探针 | mininode.js：http 收发埋点、traceparent、运行时指标、上报 | 启动 node-demo 后请求 8083，再查收集端 | 页面出现 node-demo 的进程和指标；8083 → 8081 调用的 span 入库（Java M4 完成后可验证同 traceId 贯通） |
 | M8 Python 探针 | sitecustomize 自动注入、http.server/http.client 埋点 | 启动 py-demo 后请求 8084，再查收集端 | 同上，language=python |
+
+业务 P99 验收使用无诊断的交替对照。另加 `--diagnostics` 时，仅在正式请求计时结束后写出请求时段，用同机 HotSpot 纳秒 GC 日志统计最慢 1% 请求与三端暂停的重叠。重叠代表时间相关性，保留全部样本计算 P99。见[开销复验](production-ingest.md#验证链路采样和业务开销)。
 
 压测脚本自写（`scripts/LoadGen.java`，单文件直接运行，输出 P50 和 P99），因为 JMH 本地没有。开销目标（待实测校准）：探针初始化 1 秒内完成，常驻额外堆内存 32 MB 以内。
 
@@ -423,7 +438,7 @@ M6 的前置条件：在 WSL 里安装 `build-essential` 和 `openjdk-17-jre-hea
 - 正常停止时先停止接收新请求，再 flush 写队列、提交最后事务并关闭连接。生产参数、WAL、单实例持久卷和恢复步骤见 [收集端生产参数](production-ingest.md)。
 - 定时保留默认关闭。可按客户要求通过 `MINI_RETENTION_HOURS` 启用，启用前验证留存、磁盘使用和备份。
 - Quack PoC 使用独立读写会话。连续遥测按表合成 `VALUES` 批，通常每段最多 1,000 行和约 256 KiB SQL 文本，单行超出分段目标时单独发送。单个遥测请求解压上限为 1 MiB。多张表和分段一起提交，由相同主键和内容检查保证重复上报幂等。存储断开后丢弃失败会话，下次请求重新连接，收到 503 的上报方按原 ID 重试。启动和运行方式见 [Quack 试点](production-ingest.md#quack-试点)。
-- Rust Collector PoC 与 Java Collector 共用探针 HTTP 契约、DuckDB 表结构和控制台 HTML，独立配置端口和数据目录。内嵌模式通过 `duckdb-rs` 在同一个 DuckDB 实例上创建读写连接，写线程使用 Appender 装入临时表，在同一事务合并并检查重复内容。Quack 使用两条独立会话和分段 SQL，失效会话在下一次读写时恢复。Rust 另外限制并发解压和队列中待处理遥测的解压字节数，保持原有提交确认和 503 重试语义。见 [Rust Collector 试点](production-ingest.md#rust-collector-试点)。
+- Rust Collector PoC 与 Java Collector 共用探针 HTTP 契约、DuckDB 表结构和控制台 HTML，独立配置端口和数据目录。内嵌模式通过 `duckdb-rs` 在同一个 DuckDB 实例上创建读写连接，启动时核实 traces 和 spans 的主键。两者匹配时先在一个事务中用 Appender 直接写两表。若追加失败，回滚后整批回到临时表做逐字段及 JSON 内容比较，相同数据跳过，冲突返回 503。其他报文随同一事务提交，提交失败不自动重放。缺少主键时仍使用临时表。单实例心跳用带参数的 UPDATE。Quack 使用两条独立会话和分段 SQL，失效会话在下一次读写时恢复。Rust 另外限制并发解压和队列中待处理遥测的解压字节数，保持原有提交确认和 503 重试语义。见 [Rust Collector 试点](production-ingest.md#rust-collector-试点)。
 
 ### 11.5 JSONL 一次性迁移
 
@@ -440,7 +455,11 @@ M6 的前置条件：在 WSL 里安装 `build-essential` 和 `openjdk-17-jre-hea
 
 ### 11.6 链路查询 API
 
-Rust 内嵌收集端按租户复用有界读连接池，SQL 与响应编码在阻塞线程上执行。链路列表先按筛选条件和游标排序选取最多 `4 × (limit + 1)` 个候选片段，再从候选链路的全部片段确定根节点。只有根节点落在候选集的链路才进入结果页。候选不足以证明存在下一页时，对完整筛选范围重新求页。Span 数、错误标记及参与服务数按最终页的 Trace ID 聚合。同一时间戳按 Trace ID 降序翻页。指标查询按固定字段逐快照编码。普通字符串引用当前行的文本，带转义的字符串由解码器还原。标签和 OTLP 元数据继续支持嵌套 JSON，响应沿用原来的字段顺序、空值和截断语义。
+Rust 内嵌收集端按租户复用有界读连接池，SQL 与响应编码在阻塞线程上执行。链路列表先按筛选条件和游标排序选取最多 `4 × (limit + 1)` 个候选片段，再从候选链路的全部片段确定根节点。只有根节点落在候选集的链路才进入结果页。候选查询只取相关 Trace ID 的 Span，保留根节点匹配和错误判定所需列，供选根与页内统计复用。参与服务数按同一 Trace ID 下的全部片段去重，节点数和错误状态取实际 Span，包含筛选时间窗外的子节点。只有候选片段达到上限且有效根节点不超过 limit 时才回退到完整范围求页。完整查询不物化整张 Span 表。同一时间戳按 Trace ID 降序翻页。指标查询按固定字段逐快照编码。普通字符串引用当前行的文本，带转义的字符串由解码器还原。标签和 OTLP 元数据继续支持嵌套 JSON，响应沿用原来的字段顺序、空值和截断语义。
+
+Rust 对链路列表和指标快照分别合并同一租户排队中的相同请求。先鉴权、校验参数并申请查询席位，再按解码后的完整参数键值匹配，参数顺序不影响匹配。连接就绪后在执行查询前移除该组，之后到达的请求独立读库。每个请求单独返回和审计，共享一次 SQL 查询流程和一份编码结果。首个客户端离开不影响其他等待者。开始执行前所有客户端都已离开时跳过查询，执行失败时仍在等待的请求收到可重试的 503。各租户没有跨请求的结果缓存。按租户和接口分别统计每组从请求准入前到执行的等待、读取并构造结果、最终编码耗时。每阶段只保留计数、累计和峰值等固定大小的统计，不保留查询参数和响应内容。
+
+两类接口共用每租户 4 个大响应发送席位，响应达到 1 MiB 时申请。等待期间保留查询准入配额，数据库连接在生成结果后归还。每份响应由 HTTP 层释放最后一片数据后收回席位。等待发送席位超过 5 秒返回 503。该限制不约束单个结果的大小、系统网络缓存或进程 RSS。详见[大数据量查询压测](production-ingest.md#大数据量查询压测)。
 
 保留 `GET /api/traces` 和 `GET /api/traces/{traceId}`，新增参数均为可选参数，旧的 `limit` 调用仍返回 `traces` 数组。
 
@@ -478,6 +497,8 @@ Rust 内嵌收集端按租户复用有界读连接池，SQL 与响应编码在�
 
 ### 11.7 链路页面
 
+控制台与 Rust 登录页提供简体中文及英语。界面语言依次采用 URL 的 `lang`、浏览器保存的选择、浏览器首选语言（英语使用 en，其余默认简体中文）。语言选择保留当前路由与查询条件；翻译限于界面文案，采集的服务名、日志和异常栈沿用原文。
+
 页面以“链路”为主视图，指标和进程作为独立页签，不再把三个长 section 全部堆在首屏。
 
 **筛选区与列表：**
@@ -498,7 +519,7 @@ Rust 内嵌收集端按租户复用有界读连接池，SQL 与响应编码在�
 - 右侧是与左树联动的节点工作区，不再是列表后追加的平铺详情。点击任一节点后显示节点名称、服务/实例和组件，并提供“详情 / 耗时 / 错误”可用页签；当前没有代码栈和日志数据，不展示“代码栈”“日志”空页签。
 - “耗时”页提供列表/瀑布图切换、自适应全链、放大、缩小和全屏。时间轴取所有 span 的最早开始和最晚结束，节点行显示层级、服务/语言、ENTRY/EXIT、相对开始时间、耗时和比例条。
 - 左树选中节点与右侧瀑布行保持同步；跨服务 EXIT 与下游 ENTRY 有明确关联，选中任一端时同步高亮另一端。错误节点使用统一红色标记并自动展开到对应位置。
-- “详情”页显示 HTTP（`http.method`、`http.url`、`http.status_code`）、JDBC（名称中的 SQL、`db.type`、`db.url`、`db.rows`）、`error` 和服务实例；原始 JSON 默认折叠。“错误”页只展示已上报的 error 文本，未采集堆栈时明确说明，不伪造代码栈。
+- “详情”页显示 HTTP（`http.method`、`http.url`、`http.status_code`）、JDBC（SQL 结构、`db.type`、`db.system`、`db.rows` 和可用的指纹）、`error` 和服务实例；原始 JSON 默认折叠。“错误”页只展示已上报的 error 文本，未采集堆栈时明确说明，不伪造代码栈。
 - 负偏移、异常耗时和数据质量问题显式提示，不通过取绝对值或钳为零掩盖。动态文本使用 `textContent` 或安全 DOM API。
 - 加载、空结果、查询失败、trace 不存在和存储不可用均有明确状态；请求失败不覆盖已显示的成功数据。
 - 详情 URL 使用 `#trace=<id>` 并记录视图、选中节点、过滤条件和缩放状态，支持浏览器前进/后退、复制分享和返回原列表位置。
@@ -612,6 +633,26 @@ Rust 内嵌收集端按租户复用有界读连接池，SQL 与响应编码在�
 - Call Tree 与 Call Map 共享选中服务/实例和过滤条件，切换视图不重新请求 trace、不丢失展开状态；键盘可切换节点、视图和右侧页签。
 - RED（请求率/错误率/耗时）统计、关键路径、Trace 对比、通用应用日志和 Profiling 联动属于后续迭代。
 
+#### 11.7.7 慢 SQL 指纹与调用明细
+
+- Java 在 JDBC 入口仅读取已知驱动的语句模板或 Statement 入参，不调用驱动的调试字符串，不上报连接 URL。缺少模板时使用 JDBC。Rust 在进入写队列前归一化原协议 JDBC 和受支持的 OTLP SQL 节点。新名称仅含结构关键词、标点和占位符。数据库类型与规范化的词法序列生成 SHA-256 摘要，普通标识符参与摘要，字面值与绑定占位符统一为 `?`。SQL 节点移除可能复述语句的错误文本，保留 Span 错误状态。写队列按解压原文和规范化 JSON 中较大的字节数计费，使用流式计数避免再复制报文。
+- 复用租户的 spans 表。Rust `GET /api/overview` 的 `slowSql` 按服务、数据库类型和 `mini.sql.fingerprint` 汇总 JDBC 及具有指纹的 OTLP 数据库 EXIT，按连续分位数 P95 降序取前 12。耗时相同时按开始时间、Trace ID、实例和 Span ID 降序确定最慢样本。旧 JDBC 按原名称的独立摘要聚合，读详情时隐藏原名与旧标签，不修改历史库。拓扑按调用服务与引擎归类，无法确定引擎时使用 jdbc。
+- `GET /api/sql/calls?service=…&fingerprint=…` 需要查询权限。可传毫秒 `fromMs`、`toMs`、整数 `minMs`、布尔 `errors`、`limit`（默认 25，最大 100）和 `cursor`。先按窗口、服务、耗时和标签预筛，再精确比较摘要。基于与最慢样本一致的五字段排序向下翻页，返回 `calls`、`hasMore`、`nextCursor`。跳转以 Trace ID 定位链路，再用服务、实例和 Span ID 选中节点。切换链路时先清空旧内容，避免请求异常时仍显示上条数据。[部署与限制](production-ingest.md#慢-sql-与链路定位)
+
+#### 11.7.8 SQL 调用与数据库指标
+
+- 每次调用可以关联一个目标。同一服务与指纹跨多个库时依旧共享排名，调用列表各行与 Span 详情独立读取目标。无目标时不按应用实例、数据库类型或 SQL 文本猜测。
+- Java 探针加载配置时构建 `jdbc.target.<别名>` 映射，默认关闭目标读取。启用后仅对 MySQL 和 PostgreSQL 调用驱动本地访问器，按去除查询串的单主机 JDBC 地址精确匹配。重复目标、无法识别的地址与不支持的驱动不附加标签。探针不持有连接，也不导出连接地址。MySQL Connector/J 的预编译模板从内部 query 的 originalSql 读取。
+- Rust 对 JDBC 与 OTLP 数据库客户端的 `mini_apm.db.instance` 只接受 PostgreSQL 和 MySQL 的 1–128 位实例别名，格式为 `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`。复用原 Span 标签，调用接口增加可空 `dbInstance`，不新增表或后台任务。实例别名由上报方负责，必须与同租户的采集实例一一对应。
+- 点击「数据库指标」才打开原指标页，固定 `infra.postgresql` 或 `infra.mysql`、目标别名、Span 起止各外扩 5 分钟。空窗口不切换到其他实例，失败可重试。浏览器后退恢复展开的调用列表和筛选。
+
+#### 11.7.9 从数据库指标反查 SQL
+
+- Rust 的 PostgreSQL 与 MySQL 指标页提供「关联 SQL」。手动展开才发起查询，使用最近一次成功查询的实例和时间窗并暂停自动刷新。收起或重新查询指标会清除结果。支持按应用服务全名过滤、指纹与调用分别翻页、查看最慢样本、按错误与最短耗时找单次调用。浏览器后退保留筛选与页码。
+- `GET /api/sql/groups` 要求查询权限、`dbSystem`（postgresql 或 mysql）和 `dbInstance`（合法实例别名）。使用当前租户只读连接，可选 `service`、`fromMs`、`toMs`、`limit`（默认 12，上限 50）和 `cursor`。先按带引号的别名预筛，再一次解析数据库类型、指纹和实例别名。只统计有指纹且精确匹配的 JDBC 或 OTLP 数据库 EXIT。返回 `slowSql`、时间窗、目标、`hasMore`、`nextCursor`。以未舍入 P95 和次数降序、服务与指纹升序作为分页键。
+- `GET /api/sql/calls` 可成对指定同样的 `dbSystem` 与 `dbInstance`，仅传一个或值无效返回 400。排名和明细使用同一范围。无目标时保留旧总览跨库统计。固定时间窗不冻结底层数据，迟到的 Span 可能更改排名。
+- 这两个只读请求收到 503 且 `Retry-After` 为 1–5 秒时，前端等待指定时间并加入 0–250 ms 随机延迟，最多自动重试一次。面板被关闭或查询被替换时不重试。仍失败时由用户选择是否重试。没有新存储或常驻缓存。
+
 ### 11.8 JVM 与多运行时指标展示
 
 页面统一命名为“运行时指标”，Java 实例展示 JVM 布局，Node.js 和 Python 实例只展示各自已采集的能力。默认选择第一个有数据的实例和最近 1 小时；必须先定位到单个 `service + instance`，不能把多个实例的值直接拼成一条曲线。
@@ -650,7 +691,7 @@ Java 17 · host-a · PID 12345 · 启动于 10:00 · 最近数据 3 秒前   [�
 | Java 类加载 | `jvm.classes.loaded` | 当前已加载类数的原始 gauge，不计算加载速率 |
 | 进程 CPU | `proc.cpu.percent` | 百分比；Java、Node.js、Python 共用名称，但不假设各运行时采集算法相同 |
 | Node.js 运行时 | `node.heap.used`、`node.heap.total`、`node.rss`、`proc.cpu.percent` | heapTotal 不能标成 JVM max；内存使用字节，CPU 使用百分比 |
-| Python 运行时 | `py.threads`、`proc.cpu.percent`、可选 `py.rss.kb` | Windows 没有 `py.rss.kb` 时隐藏 RSS 卡片；该值来自 `ru_maxrss`，Linux 上按 KiB 转为字节并标为“峰值 RSS”，不能冒充实时 RSS |
+| Python 运行时 | `py.threads`、`proc.cpu.percent`、可选 `py.rss.kb` | Windows 没有 `py.rss.kb` 时隐藏 RSS 卡片；该值来自 `ru_maxrss`，macOS 探针先把字节换算为 KiB，界面统一按 KiB 转为字节并标为“峰值 RSS”，不能冒充实时 RSS |
 
 - 内存按 1024 进制显示 KiB/MiB/GiB，百分比最多一位小数，计数使用整数；坐标轴使用缩写，tooltip 保留完整数值和单位。
 - 当前 GC 数据虽以 `type: gauge` 上报，语义实际是累计采样。M9 展示层只对这两个已知指标做差分，其他 gauge 保持原值，不能把所有指标都当计数器。
@@ -685,6 +726,14 @@ Java 17 · host-a · PID 12345 · 启动于 10:00 · 最近数据 3 秒前   [�
 - 从指标或实例进入链路时，使用“参与服务/实例”条件而不是“根服务”条件，并带上当前时间窗，确保下游实例也能找到经过它的链路。
 - 从 trace 摘要或选中 span 进入指标时，带上该节点的 `service + instance`，时间窗默认为全链起止时间前后各 5 分钟；链路 epoch 微秒转指标 epoch 毫秒时下界向下取整、上界向上取整，避免截断边界点。
 - 页签、服务、实例、时间范围和自动刷新状态写入 URL；刷新、前进/后退和复制链接后恢复。仍兼容 `#trace=<id>` 的链路分享入口。
+
+#### 11.8.6 HikariCP 连接池与获取超时
+
+- Java 探针默认不织入连接池。启用 `pointcut.hikari=true` 时只增强带超时参数的实现方法，避免无参入口重复记录。首次借用时按对象身份登记，每个 JVM 最多 16 个弱引用。采样时清退已关闭或已回收的池。只接受 1–64 位逻辑名，格式为 `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`，无效、重名或不可读时分配 `pool-N`。不持有连接，不引入 Hikari 依赖。
+- 每池固定 32 个计数槽，线程按 ID 选槽，完成时只更新该槽。采样线程逐槽汇总并清零，在锁外读取池状态和组装数据。复用原指标批次，连接状态是采样瞬时值，获取次数、失败、超时与最长耗时按完成区间统计。读取异常跳过该池，不影响 JVM 指标。
+- 有活动父节点时，失败或达到 `hikari.slow.ms`（默认 100）的获取生成 `hikari` EXIT，每个父节点最多 32 条。仅标记池名、超时状态及必要的异常类型和去除消息的栈。获取和随后执行的 JDBC 为同级，连接池节点不参与慢 SQL 排名。
+- 运行指标页只在有池数据时显示池选择、摘要和两张图。按超时次数、等待线程峰值、最长获取耗时降序选池。按需展开已采样请求，固定时间范围并暂停刷新。Rust 查询 `GET /api/pools/waits` 要求服务、实例和池名，时间窗默认最近一小时，按节点结束时间筛选，按耗时、开始时间、Trace ID、Span ID 降序游标分页，默认 25 条、最多 100 条。复用查询权限、租户隔离与审计，不新增表。
+- Rust 的 `hikari_timeouts` 规则按服务和实例合计窗口内所有池的超时次数。只比较有效样本，实例完全无样本时不自动恢复。事件跳转到触发窗口，优先显示超时最多的池并筛选超时请求。Java 收集端只展示已有指标，隐藏新增查询与规则控件。
 
 ### 11.9 实施顺序
 
@@ -763,13 +812,21 @@ Java 通过 span 的 `tags.error`、`tags.error.type`、`tags.error.stack` 提�
 
 Rust 7072 在进程内终止 HTTPS。服务端把具名凭据解析为租户、角色和凭据 ID，浏览器会话继承相同身份。中间件把对应租户的 Collector 状态交给业务路由，所有查询、上报、告警和留存操作因而使用同一个租户的数据库连接。嵌入式 DuckDB 对每个租户单独分配文件，`default` 继承既有单租户库路径。相同的 Trace ID、Span ID 或规则 ID 可以出现在不同租户。各租户共享进程资源总预算，管理路由只操作所属租户。
 
+上报鉴权在读取和解压请求体之前执行。HTTP/1 请求被提前拒绝且请求体尚未读完时，Rust 服务端返回 `Connection: close`。客户端应使用新连接发送下一次请求。HTTP/2 响应不带此头。
+
 登录、退出、查询与管理请求写入独立的 JSONL 审计文件。管理请求有同步记录的开始与完成阶段，使用同一个请求 ID。审计字段使用受控的路由模板和身份标签，业务内容与凭据留在审计文件之外。审计文件由宿主机保管，跨租户存储与长期容量验收独立开展。
+
+本地审计文件由一个专用线程顺序追加。最多 128 个待审计请求，写入队列另有 128 条硬上限。请求异步等候写入确认，排队时不占用查询用的阻塞线程。管理意图写入并同步后才执行操作。已入队记录在连接关闭后仍继续处理。发生文件错误时停止写入，排队中的请求和后续需要审计的请求均无法获得成功确认。不同租户仍共享这个文件和写线程。
+
+状态接口按租户提供固定空间的阶段统计 `storageTiming`，分别测量遥测写行、提交、等待查询、执行查询、等待审计和审计文件写入。每阶段记录完成时间和耗时峰值，区分内部接收端已关闭的已提交请求与客户端丢失 HTTP 回执。统计不包含请求正文、身份和 SQL。详见[分阶段定位超时](production-ingest.md#分阶段定位超时)。
 
 ### 11.15 证书热轮换与集中审计归档
 
 Collector 支持从版本化证书目录加载私钥和证书链。发布工具先验证目标名称、证书链、证书生命周期和密钥，再更新同一文件系统上的目录指针。进程对同一版本同时加载密钥和证书，读到完整有效的配置后原子替换 TLS 握手配置。已有连接由原 TLS 会话继续承载。生产域名和颁发链由环境提供。
 
 审计归档进程独立于 Collector 请求线程。按源文件身份及字节偏移识别完整审计段，带上连续范围、当前摘要和上一段摘要，提交到具有 S3 Object Lock COMPLIANCE 的对象版本。S3 返回的版本、内容校验和与保留期限确认后更新游标。上传重试沿用相同对象键，条件写入避免覆盖。已归档版本受集中保留策略保护，源文件和游标使用受保护卷，未归档窗口由本地容量及告警策略管理。权限、轮换和 24 小时验收流程见 [收集端生产参数与异常采集](production-ingest.md)。
+
+长测把客户端回执、最终入库计数、状态采样和换证分开验收。模拟负载各流按租户和换证窗口有界保存失败样本，不写认证信息和请求内容。每个租户分别核对链路、节点及两类日志。即使某次超时后入库成功，业务流仍判失败。计数差异本身不应阻止收尾验证。
 
 ### 11.16 OTLP/HTTP 接入
 
@@ -795,6 +852,123 @@ OTLP Metrics 支持 Gauge、Sum 与显式 Histogram。租户由上报凭据确�
 | 已恢复（resolved） | 有样本且当前窗口指标已回到阈值正常侧 | 记录评估时间，再次越线时创建新事件 |
 | 已关闭（closed） | 停用、删除或变更规则的服务、指标、比较条件或窗口，或升级时归档历史重复事件 | 保留触发记录和关闭时间 |
 
-没有对应服务的窗口样本时保留原状态。每 30 秒的后台评估与人工评估共用 DuckDB 单写队列。规则变更和事件关闭在同一事务提交。模式 v1 升级到 v2 时，已有遥测表保持原结构，对旧的打开事件按规则和服务保留最新一条，历史重复或已失效的事件标记为已关闭。
+没有对应服务的窗口样本时保留原状态。每 30 秒的后台评估与人工评估、规则变更、确认及静默操作在租户内串行执行。规则变更和事件关闭在同一事务提交。模式 v1 升级到 v2 时，已有遥测表保持原结构，对旧的打开事件按规则和服务保留最新一条，历史重复或已失效的事件标记为已关闭。
+
+Rust 内嵌模式默认从同一 DuckDB 实例增加一个告警连接，仅写告警相关表。遥测合批与保留清理仍走原写线程。评估读取事务快照，执行期间新提交的样本留待下一轮评估。告警队列最多执行一项，另有 `MINI_ALERT_QUEUE_CAPACITY` 个等待席位（默认 8，最大 256）。排队取消释放席位，已派发任务持有席位直到事务结束。设为 0 时与 Quack 模式一样共用原写队列，Java 保留原调度。状态监测使用同一租户查询权限访问 `GET /api/system/status?light=true`，只读进程内计数器，不占 DuckDB 查询连接。默认接口继续返回精确行数和文件大小。详见[告警队列与写入耗时](production-ingest.md#告警队列与写入耗时)。
+
+控制台「系统与存储」读取现有状态响应，按租户展示批次及独立告警队列的排队与执行耗时、峰值和异常计数。手机端上下排列，尚无耗时样本显示破折号，旧接口缺少字段时隐藏区块。刷新失败保留上一次数据并提供重试。
 
 `GET /api/alerts` 支持可选 `status`、`limit`（1–500）和 `before`（上页返回的 `nextCursor`）。事件按触发时间和 ID 降序排列。响应中的 `firingCount` 始终是全库待确认总数。控制台每页 25 条；新事件按触发时保存的窗口跳转到错误链路、相关链路或服务指标。旧事件没有窗口快照时，跳转范围取触发前一小时。
+
+
+### 基础设施缺测与规则查询
+
+普通阈值规则在缺少数据时保持状态。Rust 新增单独的 `infra_missing` 规则，按租户、基础设施服务和实例匹配。v2 的 `alert_rules` 加入可空 `instance` 列，已有规则保持空值。规则创建与编辑使用管理权限，指定七类基础设施服务之一、一个完整实例 ID、1 到 1,440 分钟窗口、`operator="<"` 与 `threshold=1`。切换目标、停用或删除规则会关闭原事件。
+
+首次评估检查整个历史窗口。对所有启用的实例缺测规则，先以最长窗口限定扫描范围，再按目标计算不晚于评估时刻的最新 OTLP 指标时间，用各规则自己的窗口比较。窗口包括两端。没有样本的目标生成待确认事件，已打开的目标保持状态；收到窗口内的任意指标样本后，下次评估将事件转为已恢复。进程注册、日志、链路、过期点与未来时间点不作为恢复依据。只对明确配置的目标执行检查。门限为零样本，监测的是实例整体停报，不能判断单个指标是否缺失或机器是否宕机。
+
+`GET /api/alerts?view=badge` 只返回租户待确认计数和功能开关。告警中心在事件分页参数外加 `ruleLimit=25`，规则按创建时间与 ID 倒序独立分页，每页 1 到 100 条。下一页的 `ruleBeforeMs`、`ruleBeforeId` 来自 `nextRuleCursor.ms` 和 `nextRuleCursor.id`。可选 `ruleQ` 按名称、服务、实例、消费组、主题或指标标识做不区分大小写的字面量子串匹配。传 `watchService` 和 `watchInstance` 时额外返回该目标的 `watchRule`，优先启用且较新的规则，便于从实例直接编辑。省略 `ruleLimit` 保留原全量规则响应。Java 版不展示未支持的规则、搜索及翻页控件。
+
+#### 主机采集源独立停报
+
+- 保留整实例 `infra_missing`。新增 `infra_host_missing` 与 `infra_process_missing`，仅适用于指定的 `infra.host` 实例。操作符、阈值、窗口和权限沿用实例规则。来源标识复用规则的 metric 字段和事件生命周期。切换来源会关闭旧事件。带 `ruleLimit` 的规则查询可在 `watchService`、`watchInstance` 外传 `watchMetric`，按来源查找该实例原规则。能力标志为 `hostSourcesSupported`。
+- 同一次评估按最长窗口扫描目标的 OTLP 指标，取整体与每种来源的最新时间。未启用来源规则时跳过标签与元数据解析。来源必须有非负数值。主机样本匹配 host.yaml 中 CPU、内存、文件系统、磁盘和网络 9 个指标之一，核对 Contrib hostmetricsreceiver 的 scraper scope 与 Gauge/Sum 类型。进程样本只取 scope 为 `mini-apm.linux`、单位为 By 的 `process.memory.usage` Gauge，验证 PID 和进程摘要格式。不要求当前应用注册仍存在。一个实例中同类型的任一样本即可恢复对应来源。
+- 采集状态页单独调用 `GET /api/metrics?view=hostSources&instance=…&fromMs=…&toMs=…`，与告警共用来源判断，忽略未来时间。每来源最多 30 个时段，窗口含两端。返回每个非空时段的起始序号、指标点数和最后采样时间，界面不拉取原始标签。空时段表示没有对应样本，不能据此断定采集进程或机器停止。事件跳转使用触发时刻与规则窗口。详见[接入和验证](../mini-apm/deploy/infra/README.md#host-data-sources)。
+
+### Kafka 消费组积压
+
+Rust 对每个租户的 `infra.kafka` 使用稳定的集群实例 ID。由独立的 Contrib 接收器读取分区数和每个消费组在各主题分区上的积压。只转发两种 OTLP 指标，沿用现有队列、指标表和保留期。页面不拉取所有分区的原始标签。SQL 先对不同的标签集合解析一次，选中目标后再聚合。列表按每对消费组和主题的最新采样查询，详情及告警共用相同的完整性检查。
+
+按纳秒对齐单次积压采样，匹配同一集群和主题在该时刻及之前 90 秒内最近一次分区数。预期 N 个分区时，须恰有 N 条明细、分区号覆盖 0 到 N−1 且每个值是非负整数。否则总量及最大值为空。完整采样计算总积压、最大分区积压和对应分区号。图表在采样不完整或间隔超过 90 秒时断开。列表与摘要以所选窗口末端判断新鲜度。
+
+- `GET /api/metrics?view=kafka&instance=…&fromMs=…&toMs=…` 使用现有查询权限，时间单位为毫秒。列表以消费组、主题升序排列，`q` 做不区分大小写的字面子串查询。默认 25 行、最多 100 行，续页传末行的 `afterGroup` 和 `afterTopic`。同时给出 `group` 和 `topic` 时精确查询曲线，最多返回最新 2,000 个点，按时间升序。两种响应均用 `hasMore` 标明是否截断。
+- `kafka_lag` 规则固定服务 `infra.kafka`，支持大于、大于等于。按租户、规则、集群、消费组和主题独立判定。每轮批量评估最近一次采样，须在规则窗口内且不超过 90 秒。最新样本不完整或缺失时保持事件状态，不回退到此前完整样本。没有启用规则时跳过分区扫描。
+- v2 的 `alert_events` 追加可空 `consumer_group`、`topic`。控制台从事件回到原触发窗口。原始变化流和可投递变化流均包含 `consumerGroup`、`topic`，转发器可按这两个字段精确匹配。维护期沿用服务和实例范围。
+
+#### Kafka 单组缺测
+
+`kafka_missing` 是独立规则。v2 的 `alert_rules` 增加可空 `consumer_group` 和 `topic`，配置使用 `service=infra.kafka`、精确的 `instance`、`consumerGroup`、`topic`，条件为完整采样数小于 1。窗口支持 1 至 1,440 分钟，包含两端。只有源时间在窗口内且按上文分区检查得到有效总量的采样才计入，积压为 0 也有效。仅有主题元数据、同集群其他组的点、其他主题的点、部分分区或未来样本均不能恢复事件。重复收到过期数据不会重置窗口。首次评估包含已有数据。规则停用、删除或修改目标关闭原事件。告警状态、静默、通知路由和权限复用现有机制。
+
+每次评估先查询最大窗口，没有启用规则则跳过。仅对受监控的集群扫描时间范围内的两种指标，对匹配的组与主题按采样时刻检查分区，再取最近完整采样与各规则窗口比较，一次合并所有状态变化。控制台用 `kafkaMissingSupported` 决定是否展示入口。规则分页同时传 `watchService=infra.kafka`、`watchInstance`、`watchGroup`、`watchTopic` 以精确查找现有规则。仅传服务和实例仍查整个集群的 `infra_missing`。查看告警证据时锁定原集群、组、主题和触发窗口。
+
+### 数据库实例峰值告警
+
+- Rust 通过 `databaseAlertsSupported` 开放 PostgreSQL 连接数、MySQL 已连接和运行中线程数三种规则。服务和实例必须精确匹配。[规则与指标对照](../mini-apm/deploy/infra/README.md#database-alerts)。复用 OTLP、现有告警表、生命周期与租户权限，不增加常驻任务。使用 `watchService`、`watchInstance`、`watchMetric` 获取已有规则，省略指标仍查询停报规则。
+- 未启用时只查询规则表。已启用时以最长窗口限制时间范围，按服务、实例、指标对目标去重并分配本次查询内的数字编号。仅匹配目标的读数参与聚合，按编号与毫秒时间分组后才关联各规则，避免同目标多条规则导致重复计数。时间窗包含两端，排除未来值。判定峰值时忽略无效读数。若最新读数无效、重复、超过 90 秒或窗口无读数，该规则本轮不变更状态。一次合并触发和恢复。
+- 指标页使用已有快照计算读数和峰值，显示各自时刻。连接数和线程数图使用整数刻度。`mysql.threads` 的 `kind=created` 单独成图，保留其他序列。事件保存首次越线值，跳转到触发时的实例和时间窗。迟到样本或保留期清理会影响后续查看的曲线。
+
+### Redis 实例告警与通知
+
+Rust Collector 给 v2 的 `alert_events` 增补可空的 `instance` 列。原服务规则沿用空实例。Redis 规则固定使用 `infra.redis`，按租户、规则和实例独立触发、确认及恢复。同一评估周期只为每个不同的窗口长度读取一次 Redis 聚合。控制台从事件快照恢复触发时的起止毫秒和实例。
+
+`GET /api/metrics?view=redis&service=infra.redis&instance=cache-a&fromMs=…&toMs=…` 聚合窗内的累计计数。每个区间的两端都须在窗口内。同一实例、指标、序列、累计起点的相邻样本相减。同毫秒歧义、计数倒退、相隔超过 90 秒或命中和未命中区间不匹配时，对应差值无效。命中率取有效区间的命中总数除以总访问次数，乘 100；无访问时返回 null。淘汰数独立求和。图表最多返回最近 20,000 个点，汇总使用全窗口。最新区间无效或最新样本距评估时间超过 90 秒时，相应告警保留原状态。
+
+`GET /api/redis/calls?instance=cache-a&fromMs=…&toMs=…` 在用户点击时查询当前租户中起始时间落在窗口内的 Redis 数据库出口 Span，按耗时降序最多取 20 条。OTLP 客户端必须显式上报匹配的 `mini_apm.redis.instance`。控制台用 Trace ID、应用服务、实例和 Span ID 定位调用。关联只表示访问过该目标，不推断故障原因。
+
+`GET /api/alerts?view=changes&fromMs=…&toMs=…&limit=100` 返回本租户事件的触发、恢复和关闭记录。确认操作不产生通知。分页固定首次返回的 `toMs`，下页使用末行 `changedAtMs` 作为 `fromMs` 并传 `after=<marker>`。可选的独立转发进程只读取查询接口，Webhook 故障不占用写入线程。通知按至少一次投递设计，接收方须按幂等键去重。部署和补发见[基础设施指南](../mini-apm/deploy/infra/README.md#redis-alerts)。
+
+### 维护静默和通知路由
+
+租户库新增 `alert_silences`。管理角色向 `POST /api/alerts/silences` 提交 `service`、可选 `instance`、维护原因 `reason`、可选开始毫秒 `startMs` 和整数时长 `minutes`。省略开始时间时由写入线程确定起点。限制未来 90 天内开始、持续 1 分钟至 7 天，拒绝同一目标重叠或相接的窗口（409）。冲突检查与插入由单写线程在同一事务完成。`DELETE /api/alerts/silences/{id}` 记录取消时间，保留计划起止时间。已结束、已取消或其他租户的 ID 返回 404。读权限通过 `GET /api/alerts/silences` 查进行中和待生效的安排，`history=1` 查到期和取消记录。按创建时间和 ID 倒序，`after` 传上一页的 `nextCursor`。沿用管理和查询审计。
+
+原始 `view=changes` 不变。转发器加 `delivery=1` 获取可投递变化。时间区间左闭右开。按事件快照里的服务和实例匹配，触发与结束都落在同一窗口时不通知。其他落在静默内的变化顺延至窗口结束或取消。响应保留 `changedAtMs`，增加 `notifyAtMs`。翻页以末行 `notifyAtMs` 作为下一页 `fromMs`，并带 `after=<marker>`，固定首次请求的 `toMs`。静默不改变事件生命周期、角标和原始审计，无法撤回窗口开始前的通知。
+
+转发器每租户最多 8 条接收路径。各路径用独立线程和 HTTPS 客户端，固定地址的 SQLite 进度按收集端、租户和接收 URL 的摘要区分，轮值路径按稳定组名区分。按事件快照字段精确匹配，多个目标可同时命中。网络投递期间不持有数据库锁。每次尝试记录时间、租户、接收器名称、事件 ID、阶段、轮内尝试序号和 HTTP 状态，成功回执与历史记录在一个事务中提交。只保留最近 10,000 条本地尝试。旧转发器使用原始变化流，启用静默时须升级。详见[部署指南](../mini-apm/deploy/infra/README.md#alert-routing-and-silences)。
+
+### 未确认告警自动升级
+
+升级是转发器按接收器计算的通知阶段，不修改事件状态、待确认角标或原始变化流。每条路径可选 `escalateAfterMinutes`，范围 1 至 10,080 分钟。每次扫描以收集端当前时间为准。触发时间落在静默窗口内时，起点顺延至静默结束或取消。截止时间为起点加该路径的延迟。如果截止时或实际检查时处于静默，须等解除后再检查。各级独立，不依赖前一级的 HTTPS 响应。
+
+- 只读接口 `GET /api/alerts?view=escalations&minutes=5` 沿用租户鉴权与查询审计，按事件 ID 升序列出到期且仍待确认的事件，接收方匹配在转发器本地执行。每页最多 100 条，以 `nextCursor` 作为 `after`。加 `ids` 可批量复核本租户最多 100 个逗号分隔的事件，此时不带分页参数，也会返回已解除静默的恢复或关闭记录。未到期、静默中、已确认未结束的事件不返回。
+- 独立转发器每次投递及重试前按 ID 复查，确认已发生时取消尚未发出的升级。最后一次查询至 HTTP 请求之间存在并发窗口。请求正文包含阶段、延迟、原触发时间、升级到期或结束时间，以及静默顺延后的时间。接收器按独立的幂等键执行去重。
+- 本机 SQLite 新增 `escalated(stream,event_id)`。成功投递升级后，在同一事务中写入尝试记录与待跟踪事件。回执独立于普通通知的 5 分钟重查区间和最近 10,000 条尝试。按每批 100 条检查结束状态，只有成功收到升级且仍符合路由的接收器才收到结束消息。成功发送结束消息或结束时不再匹配后释放回执。状态文件中断、损坏或更换接收地址后的边界见[部署指南](../mini-apm/deploy/infra/README.md#escalation-for-unacknowledged-alerts)。
+
+### 告警轮值
+
+独立 Python 转发器在每条接收路径中选择固定 `webhookFile` 或一个 `rotation`。每个轮值组占一个轮询线程、一个 HTTPS 客户端和一个进度流，组内 1 至 32 名成员共用 CA。普通和升级路径的筛选、静默以及确认语义保持一致。采集探针、收集端数据库和查询协议不变。排班配置在转发器本机，重启加载。[部署与离线预览](../mini-apm/deploy/infra/README.md#on-call-rotations)
+
+- `_on_call.py` 用 IANA 时区的星期和钟面分钟查最近一次交班点，跨周循环。重复或跳过的小时按当地钟面计算。临时替班使用有 UTC 偏移的绝对时间，左闭右开，优先于周表。拒绝重复交班点、重叠替班、未知成员、重复地址和无时区的替班时间。`--preview-at` 使用相同算法，离线读取配置和地址文件，无需查询令牌或状态库。
+- 首次触发和升级分别按 `notifyAtMs` 选择成员，已静默的事件使用可投递时间。历史重放使用当前配置。轮值流摘要包括收集端、租户、组名和是否升级。更换班次不会创建新游标。Webhook 正文加 `onCall.rotation` 与 `onCall.member`，历史接收人字段记录 `组名/成员名`。SQLite 新增 `assigned(stream,event_id,member)`，仅保存成员标识，与成功回执在同一个事务中写入。它独立于普通事件的五分钟重扫和一万条投递历史上限。
+- 结束通知仅发给已成功接收对应首次通知且仍匹配的成员。交班和重启后按持久化成员名查最新地址，成功发送后清理。没有首次回执的结束事件不发。原成员已从配置删除时保留回执并报告失败，避免转给他人。接收方仍应按幂等键去重。未收到成功回执前修改历史排班可能改变后续重试的目标。
+- 一条轮值路径内依次处理。某成员重试耗尽时，轮内跳过该成员剩余通知，继续处理其他成员。同组其他成员可能等待前一人的在途请求或退避。普通路径本轮有失败时保留旧游标，下次使用成功回执去重。独立接收路径继续并行执行。
+
+### 基础设施指标
+
+独立 OpenTelemetry Collector Contrib 实例使用每目标配置抓取主机、kubelet 或中间件，只转发该配置列出的指标。上报复用 Rust 的 OTLP/HTTPS 租户凭据、写队列、DuckDB 与查询 API。服务名分为 `infra.host`、`infra.kubernetes`、`infra.kafka`、`infra.redis`、`infra.postgresql`、`infra.mysql`、`infra.nginx`。实例 ID 标识采集目标；Pod 的 UID 用于区分重建前后的资源。
+
+控制台从当前租户的进程注册信息筛选基础设施实例，支持名称搜索、类型过滤和每页 50 个实例。详情复用指标时间窗、图表和原始数据表；主机 CPU 按状态显示百分比，Pod/节点 CPU 以实际核数显示，内存和文件系统以字节显示。NGINX 请求计数展示累计值。Rust 接口 `GET /api/processes?view=infrastructure` 在租户数据库中查询这七种服务。可选 `service` 精确过滤类型，`q` 按不区分大小写的实例名子串过滤。按 `(service, instance)` 升序取一页及额外一条，以 `hasMore` 指示是否可继续；下一页带上上一页末行的 `afterService` 和 `afterInstance`。缺少其中一个参数时返回 HTTP 400。默认页大小为 50，最大 100。每行只返回 service、instance 和 lastSeen。上报刷新 lastSeen 不会改变已有实例的排序；翻页查询各自读取当时的注册清单。
+
+直接进入基础设施列表、查看一个指定实例的指标均按需取数。Rust 进程页、指标选择器和其他服务筛选框共用 `/api/processes` 的查询视图。
+
+| view | 读取内容和顺序 |
+| --- | --- |
+| services | 当前租户去重后的服务名，按名称升序返回 |
+| directory | 实例、语言、PID、主机、运行时与最近上报时间；按服务及实例分页 |
+| instances | 仅服务名和实例名；按所选服务、实例名关键词及同一游标分页 |
+| detail | 按服务与完整实例名取一条详情；省略实例时选该服务最近上报的一条，时间相同时按实例名排序；未找到时返回 `process: null` |
+
+进程列表和指标选择器每页默认 50 条，上限 100 条。实例详情展开后读取，当前页计数仅指本页。指标页能保留直接链接里的历史实例，按同一服务搜索或翻页时，点查询后才切换图表。Java Collector 继续提供原注册清单，共享页面缓存并在本地筛选分页。未指定视图的 API 保留原响应。
+
+
+#### 主机设备指标与告警
+
+Rust 通过告警能力字段 `hostIoSupported` 启用主机设备页。主机概览使用 `GET /api/metrics?view=hostOverview&service=infra.host&instance=…`，只加载 CPU 利用率、内存和文件系统用量。省略视图仍可读回原始计数器。应用探针不采设备数据。独立的 [host.yaml](../mini-apm/deploy/infra/host.yaml) 每 30 秒抓取白名单指标，复用 OTLP 表与写队列。
+
+- `GET /api/metrics?view=hostIO&instance=…&kind=disk|network` 在当前租户按实例和时间窗查询。默认最近一小时，可指定毫秒 `fromMs` 和 `toMs`。目录按 I/O 字节计数的标签先聚合再解析设备名，忽略空名。按设备名升序分页，`q` 是忽略大小写的字面子串，`after` 是上页末设备名，每页默认 25 条，最多 100 条。指定 `device` 后不能同时传 `q` 或 `after`。详情按采集时间升序返回最近 3,000 点，超限时 `truncated=true`，界面标明摘要峰值的取样范围。
+- 只对匹配单位的非负、单调、累计 Sum 换算。设备详情先按实例和标签文本预筛。带转义的 JSON 保留到精确匹配，避免漏掉引号、反斜杠或 Unicode 转义的设备名。用一次多路径提取读取设备与方向，精确匹配后再批量提取元数据字段。详情和告警共用这段 SQL，按指标和采样纳秒时间判重。速率为计数差除以真实秒差。查询向前多取 90 秒作为首点基线。时间间隔超过 90 秒、采集起点或序列变化、同点多个序列、计数回退时速率为空。磁盘耗时以同一 scope、起点与相同采样区间的耗时增量除以操作次数增量，换算成毫秒。零次操作留空。网卡错误及丢包单位为次/秒和包/秒。
+- 规则和事件表各增加可空的 `device`。仅 `infra.host` 的确切实例和设备可设规则。吞吐指标为 `host_disk_read_mib_s`、`host_disk_write_mib_s`、`host_net_receive_mib_s` 和 `host_net_transmit_mib_s`，耗时为 `host_disk_read_ms` 和 `host_disk_write_ms`。评估与详情共用换算逻辑，评估使用整个窗口，不受详情展示上限影响。最新点须在 90 秒内且有效，否则原状态不变。按窗口峰值与阈值作 `>` 或 `>=` 比较。事件、通知、升级和回跳保留设备名。[接入和复核](../mini-apm/deploy/infra/README.md#host-io)
+
+#### Linux 进程与应用实例
+
+Java、Node.js 和 Python 探针在注册时可提供 `linuxProcessId`，取 `SHA256(boot_id:pid_namespace:pid:start_ticks)` 的小写十六进制摘要。命名空间使用 `/proc/self/ns/pid` 链接文本，启动时钟取 [proc_pid_stat(5)](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html) 第 22 字段。此标识用于区分 PID 复用和不同命名空间内的同号进程，不作为认证凭据。不可读时省略，不影响既有注册。只查询租户当前注册，摘要重复或 PID 不一致均不关联。
+
+- [独立采样器](../mini-apm/deploy/infra/README.md#linux-process-metrics)每轮最多 64 个显式目标，打开每个 PID 目录后相对读取。仅保留上一轮时钟和 CPU 计数，用第 14、15 字段之和的增量除以每秒时钟数及单调时间差。回退、首次或间隔超过 90 秒时不报 CPU。RSS 为第 24 字段乘页大小，线程数取第 20 字段。文件描述符扫描到第 65,537 项时放弃该项指标。每轮仅发一个 gzip OTLP/HTTP JSON 批次，最多 256 点，无本地重试队列。
+- Rust 复用租户 OTLP 表和现有写队列。仅关联 `infra.host`、scope `mini-apm.linux` 的非负 Gauge。标签为 `process.pid` 和 `mini.process.id`。四项指标为 `mini.process.cpu.cores`、`process.memory.usage`、`process.thread.count` 和 `process.unix.file_descriptor.count`。
+- `GET /api/metrics?view=hostProcesses&instance=…` 以 RSS 样本列出进程。默认近一小时，支持毫秒 `fromMs`、`toMs`。按摘要排序，`after` 传上页末摘要，默认 25 条，最多 100 条。`q` 按服务、实例和 PID 忽略大小写做字面搜索。用 `processId` 替代目录筛选参数读取详情，按时间升序返回最近 3,000 点，超限标记 `truncated`。超过 90 秒断开曲线，窗口末尾过期的当前值留空。跳转到实例指标和链路保留窗口。
+- `GET /api/metrics?view=processHost&service=…&instance=…` 以同一规则反查主机。唯一时返回 `matched` 和 `target`，否则为 `no_match` 或 `ambiguous`。不按主机名或单独 PID 回退。Java Collector 保留原界面能力。
+
+#### Pod 与应用链路
+
+Rust Collector 保存 OTLP ResourceSpans 上的 `k8s.pod.uid`、`k8s.namespace.name`、`k8s.pod.name`、`k8s.cluster.name` 和 `k8s.node.name` 供 Span 查询使用。链路详情通过 `GET /api/traces/{traceId}/spans/{spanId}/pod?service=…&instance=…` 打开请求时段的 Pod 指标。查询在登录租户内定位应用 Span，读取其 UID 和时间，并用已知的命名空间、Pod 名、集群和节点约束 infra.kubernetes 的实例。时间窗为 Span 开始前至结束后各 5 分钟，以毫秒查询。
+
+只有窗口内存在 Pod CPU 或内存工作集样本且唯一匹配时，接口才返回 `matched`、完整实例名和时间范围。Span 不存在返回 HTTP 404；缺少 UID、无样本、匹配不唯一分别返回 `missing_uid`、`no_samples`、`ambiguous`。已下线的实例仍可按保留的指标查询。

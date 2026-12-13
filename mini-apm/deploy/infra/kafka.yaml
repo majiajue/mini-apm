@@ -1,0 +1,25 @@
+receivers:
+  kafkametrics:
+    brokers: ["${env:TARGET_ENDPOINT}"]
+    protocol_version: 3.0.0
+    scrapers: [topics, consumers]
+    collection_interval: 30s
+processors:
+  resource/type:
+    attributes:
+      - key: service.name
+        value: infra.kafka
+        action: upsert
+  filter/selected:
+    metrics:
+      include:
+        match_type: strict
+        metric_names:
+          - kafka.topic.partitions
+          - kafka.consumer_group.lag
+service:
+  pipelines:
+    metrics:
+      receivers: [kafkametrics]
+      processors: [memory_limiter, filter/selected, resource/identity, resource/type, batch]
+      exporters: [otlphttp]

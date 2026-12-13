@@ -1,0 +1,23 @@
+receivers:
+  nginx:
+    collection_interval: 30s
+    endpoint: ${env:TARGET_ENDPOINT}
+processors:
+  resource/type:
+    attributes:
+      - key: service.name
+        value: infra.nginx
+        action: upsert
+  filter/selected:
+    metrics:
+      include:
+        match_type: strict
+        metric_names:
+          - nginx.connections_current
+          - nginx.requests
+service:
+  pipelines:
+    metrics:
+      receivers: [nginx]
+      processors: [memory_limiter, filter/selected, resource/identity, resource/type, batch]
+      exporters: [otlphttp]
