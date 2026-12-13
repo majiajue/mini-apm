@@ -31,7 +31,9 @@ public class OrderController {
     public Map<String, Object> order(@PathVariable int id,
                                      @RequestParam(defaultValue = "false") boolean fail,
                                      @RequestParam(defaultValue = "false") boolean slow) {
+        LOG.info("Processing order {}", id);
         if (slow) {
+            LOG.warn("Simulating a slow stock lookup for order {}", id);
             try {
                 Thread.sleep(800);
             } catch (InterruptedException e) {
@@ -45,12 +47,14 @@ public class OrderController {
             throw new IllegalStateException("demo-order: simulated failure for order " + id);
         }
         int stockId = ((Number) row.get("stockId")).intValue();
+        LOG.debug("Looking up stock {} for order {}", stockId, id);
         String stock = callStock(stockId);
         Map<String, Object> r = new LinkedHashMap<>();
         r.put("id", id);
         r.put("item", row.get("item"));
         r.put("stockId", stockId);
         r.put("stock", stock);
+        LOG.info("Order {} loaded", id);
         return r;
     }
 
@@ -66,6 +70,7 @@ public class OrderController {
 
     @GetMapping("/api/health")
     public Map<String, Object> health() {
+        LOG.info("Order service health check passed");
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("ok", true);
         return m;

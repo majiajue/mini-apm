@@ -1,0 +1,626 @@
+//! One complete UTC hour per tick. DuckDB owns the snapshot, the manifest
+//! is durable before the hot deletion commits. An interrupted move can leave
+//! overlap, which search and the next merge both handle by event_id.
+use crate::{
+    db::{Db, Session},
+    log_archive::{Archive, HOUR, Part, sql_path},
+    log_search::EmptyRanges,
+    now, setting,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, DirBuilder, File},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Mutex, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+static MAINTENANCE: Mutex<()> = Mutex::new(());
+
+// Fixed-size timings for one maintenance attempt. Retain the last move
+// across empty ticks so lightweight polling cannot lose the commit sample.
+#[derive(Default, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveTiming {
+    export_us: u64,
+    delete_us: u64,
+    publish_us: u64,
+    commit_yield_us: u64,
+    commit_us: u64,
+    wal_before: u64,
+    wal_after: u64,
+    checkpoint_mib: u64,
+    max_slice_us: u64,
+}
+
+#[derive(Default)]
+struct Stats {
+    last_move: MoveTiming,
+    running: bool,
+    started: i64,
+    finished: i64,
+    last_ok: bool,
+    failures: u64,
+    refreshed: u64,
+    moved: u64,
+    expired: u64,
+    last_hour: Option<i64>,
+    active_hour: Option<i64>,
+    done: usize,
+    total: usize,
+    paused: bool,
+    yields: u64,
+    delayed_ms: u64,
+    last_slow_trace: Option<Instant>,
+    trace_yields: u64,
+    write_yields: u64,
+}
+
+pub struct Tiering {
+    folder: Option<PathBuf>,
+    interval: usize,
+    hot: i64,
+    retention: i64,
+    delay_ms: u64,
+    session: Mutex<Option<Session>>,
+    stats: Mutex<Stats>,
+}
+
+const MIB: u64 = 1024 * 1024;
+
+// A dense delete logs approximately one 64-bit row ID per record.
+// Reserve one normal WAL cycle beyond it. This is a trigger, not a file
+// size limit: larger moves still fall back to DuckDB auto-checkpointing.
+fn checkpoint_mib(wal: u64, rows: u64) -> u64 {
+    let bytes = wal.saturating_add(rows.saturating_mul(8));
+    (bytes.div_ceil(MIB) + 4).min(24)
+}
+
+// SET applies across connections. Let DuckDB finish the enlarged WAL
+// cycle first. Resetting immediately would charge the very next ingest.
+// The writer never waits for maintenance and never retries a committed batch.
+pub fn restore_checkpoint(session: &mut Session, stats: &crate::writer::Stats) {
+    if !stats.checkpoint_raised.load(Ordering::Relaxed)
+        || !crate::load(&stats.telemetry_batches).is_multiple_of(16)
+        || !matches!(session.backend.wal_bytes(), Some(n) if n < 2 * MIB)
+    {
+        return;
+    }
+    let Ok(_guard) = MAINTENANCE.try_lock() else {
+        return;
+    };
+    if matches!(session.backend.wal_bytes(), Some(n) if n < 2 * MIB)
+        && session
+            .run(|db| db.exec(crate::writer::NORMAL_CHECKPOINT))
+            .is_ok()
+    {
+        stats.checkpoint_raised.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Tiering {
+    pub fn open(tenant: &str, remote: bool) -> Result<(Self, Archive)> {
+        let hot = setting("MINI_LOG_HOT_HOURS", 0, 0, 87600)? as i64;
+        let retention = setting("MINI_LOG_RETENTION_HOURS", 0, 0, 87600)? as i64;
+        let interval = setting("MINI_LOG_TIER_INTERVAL_SECONDS", 60, 1, 86400)?;
+        ensure!(
+            retention == 0 || (hot > 0 && retention > hot),
+            "log retention must exceed a positive hot window"
+        );
+        let mut archive = Archive::default();
+        let folder = if let Some(root) = std::env::var_os("MINI_LOG_ARCHIVE_ROOT") {
+            ensure!(
+                !remote && !root.is_empty(),
+                "log archives require embedded DuckDB and a directory"
+            );
+            let path = PathBuf::from(root).canonicalize()?.join(tenant);
+            if hot > 0 && !path.try_exists()? {
+                let mut builder = DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder.create(&path)?;
+            }
+            if tenant_folder(&path)? {
+                let manifest = path.join("manifest.json");
+                if hot > 0 && !manifest.try_exists()? {
+                    ensure!(
+                        fs::read_dir(&path)?.next().is_none(),
+                        "missing managed archive manifest"
+                    );
+                    let mut file = File::create_new(manifest)?;
+                    file.write_all(b"[]")?;
+                    file.sync_all()?;
+                }
+                archive = Archive::open(&path)?;
+                ensure!(
+                    hot == 0 || archive.manifest.iter().all(|p| p.generation.is_some()),
+                    "use a dedicated root for automatic log tiering"
+                );
+            }
+            Some(path)
+        } else {
+            ensure!(
+                hot == 0,
+                "MINI_LOG_HOT_HOURS requires MINI_LOG_ARCHIVE_ROOT"
+            );
+            None
+        };
+        Ok((
+            Self {
+                folder,
+                interval,
+                hot,
+                retention,
+                delay_ms: setting("MINI_LOG_YIELD_MS", 60, 0, 500)? as u64,
+                session: Mutex::default(),
+                stats: Mutex::default(),
+            },
+            archive,
+        ))
+    }
+    pub fn managed(&self) -> bool {
+        self.hot > 0
+    }
+    pub fn period(&self) -> Option<Duration> {
+        self.folder
+            .as_ref()
+            .map(|_| Duration::from_secs(self.interval as u64))
+    }
+    pub fn attach(&self, reader: &Session) -> Result<()> {
+        if self.folder.is_some() {
+            *self.session.lock().unwrap() = Some(reader.reader()?);
+        }
+        Ok(())
+    }
+    pub fn trace_finished(&self, elapsed: Duration) {
+        if self.managed()
+            && self.delay_ms > 0
+            && elapsed >= Duration::from_millis((self.delay_ms / 2).max(1))
+        {
+            self.stats.lock().unwrap().last_slow_trace = Some(Instant::now());
+        }
+    }
+    pub fn status(&self) -> Value {
+        let s = self.stats.lock().unwrap();
+        json!({"mode":if self.managed(){"auto"}else if self.folder.is_some(){"readOnly"}else{"off"},
+          "hotHours":self.hot,"retentionHours":self.retention,"intervalSeconds":self.interval,
+          "lastMove":s.last_move,"running":s.running,"startedMs":s.started,"finishedMs":s.finished,"lastOk":s.last_ok,
+          "failures":s.failures,"refreshes":s.refreshed,"movedRows":s.moved,
+          "expiredRows":s.expired,"lastHour":s.last_hour,"activeHour":s.active_hour,
+          "completedSlices":s.done,"totalSlices":s.total,"paused":s.paused,
+          "traceYields":s.trace_yields,"writeYields":s.write_yields,"yieldMs":self.delay_ms,"yieldCount":s.yields,"delayedMs":s.delayed_ms})
+    }
+    // Never sleep inside a DuckDB worker. At a slice boundary prefer a
+    // quiet gap in trace traffic, but bound the wait to avoid starvation.
+    fn throttle(&self, app: &crate::Collector) {
+        if self.delay_ms == 0 {
+            return;
+        }
+        let priority = || app.gate(true).active.available_permits() < app.gate(true).capacity;
+        let writing = || {
+            let stats = &app.writer.stats;
+            stats.executing.load(std::sync::atomic::Ordering::Relaxed)
+                || crate::load(&stats.depth) != 0
+                || stats
+                    .last_slow_batch
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(self.delay_ms))
+        };
+        let busy = app.log_searches.waiting.available_permits() < app.log_searches.wait_capacity
+            || app.reads.waiting.available_permits() < app.reads.wait_capacity;
+        let quiet = Duration::from_millis(self.delay_ms * 2);
+        let recent_slow = || {
+            self.stats
+                .lock()
+                .unwrap()
+                .last_slow_trace
+                .is_some_and(|at| at.elapsed() < quiet)
+        };
+        if !busy && !priority() && !recent_slow() && !writing() {
+            return;
+        }
+        {
+            let mut s = self.stats.lock().unwrap();
+            s.paused = true;
+            s.yields += 1;
+        }
+        let start = Instant::now();
+        if busy {
+            std::thread::sleep(Duration::from_millis(self.delay_ms));
+        }
+        // An expensive read can finish between two pressure samples.
+        // Give it a short recovery window but never starve maintenance.
+        let mut delayed_for_trace = false;
+        let mut delayed_for_write = false;
+        while start.elapsed() < Duration::from_millis(self.delay_ms * 4) {
+            let slow = recent_slow();
+            let write = writing();
+            if !slow && !priority() && !write {
+                break;
+            }
+            delayed_for_trace |= slow;
+            delayed_for_write |= write;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut s = self.stats.lock().unwrap();
+        s.paused = false;
+        s.write_yields += u64::from(delayed_for_write);
+        s.trace_yields += u64::from(delayed_for_trace);
+        s.delayed_ms += start.elapsed().as_millis() as u64;
+    }
+
+    // COPY and manifest sync can outlast the quiet gap observed before
+    // DELETE. Under sustained ingestion, prefer the gap just after a writer
+    // commit. No publication lock is held and a stalled writer cannot block
+    // maintenance indefinitely.
+    fn yield_before_commit(&self, stats: &crate::writer::Stats, before: u64) -> u64 {
+        let current = crate::load(&stats.telemetry_batches);
+        if self.delay_ms == 0 || current.saturating_sub(before) < 2 {
+            return 0;
+        }
+        let start = Instant::now();
+        let budget = Duration::from_millis((self.delay_ms * 2).min(120));
+        while start.elapsed() < budget {
+            if crate::load(&stats.telemetry_batches) != current
+                && !stats.executing.load(Ordering::Relaxed)
+                && crate::load(&stats.depth) == 0
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        start.elapsed().as_micros() as u64
+    }
+
+    pub fn tick(&self, app: &crate::Collector) -> Result<Value> {
+        let folder = self.folder.as_ref().context("archive disabled")?;
+        // Serialize maintenance across tenants, without occupying a reader
+        // from the query pool or the application write queue.
+        let _slot = MAINTENANCE.lock().unwrap();
+        let mut session = self.session.lock().unwrap();
+        let session = session.as_mut().context("archive session unavailable")?;
+        {
+            let mut s = self.stats.lock().unwrap();
+            s.running = true;
+            s.active_hour = None;
+            s.done = 0;
+            s.total = 0;
+            s.started = now();
+        }
+        let result = session.run(|db| self.step(db, folder, app, now() / HOUR));
+        let mut s = self.stats.lock().unwrap();
+        s.running = false;
+        s.finished = now();
+        s.last_ok = result.is_ok();
+        if let Ok((hour, moved, expired, changed)) = &result {
+            if hour.is_some() {
+                s.last_hour = *hour;
+            }
+            s.moved += moved;
+            s.expired += expired;
+            s.refreshed += u64::from(*changed);
+        } else {
+            s.failures += 1;
+            eprintln!(
+                "[mini-apm-rust] log tier maintenance failed; check archive storage, manifest and DuckDB budget"
+            );
+        }
+        result.map(|_| Value::Null)
+    }
+
+    fn step(
+        &self,
+        db: Db<'_>,
+        folder: &Path,
+        app: &crate::Collector,
+        current: i64,
+    ) -> Result<(Option<i64>, u64, u64, bool)> {
+        let ranges = &app.writer.stats.empty_logs;
+        let old = ranges.snapshot();
+        let idle = (None, 0, 0, false);
+        if !tenant_folder(folder)? {
+            ensure!(
+                !self.managed() && old.manifest.is_empty(),
+                "archive folder missing"
+            );
+            return Ok(idle);
+        }
+        let disk = Archive::open(folder)?;
+        if disk.manifest != old.manifest {
+            ensure!(!self.managed(), "managed archive changed externally");
+            for part in &disk.manifest {
+                if let Some(prev) = old
+                    .manifest
+                    .iter()
+                    .find(|p| p.hour == part.hour && p.generation == part.generation)
+                {
+                    ensure!(prev == part, "published files must be immutable");
+                } else {
+                    verify(db, folder, part)?;
+                }
+            }
+            ranges.publish(disk, true);
+            return Ok((None, 0, 0, true));
+        }
+        if !self.managed() {
+            return Ok(idle);
+        }
+        let expire = if self.retention == 0 {
+            0
+        } else {
+            current - self.retention
+        };
+        let cutoff = (current - self.hot) * HOUR;
+        let mut parts = disk.manifest;
+        let mut retired = Vec::new();
+        let mut expired = 0;
+        for part in &parts {
+            if part.hour < expire {
+                expired += part.rows as u64;
+                retired.extend(part.paths(folder)?);
+            }
+        }
+        parts.retain(|p| p.hour >= expire);
+        let before = crate::load(&app.writer.stats.telemetry_batches);
+        let mut timing = MoveTiming::default();
+        let mut committing = Instant::now();
+        let result = db.transaction(|db| {
+            let first: Option<i64> = db.conn.query_row(
+                "SELECT min(timestamp_ms) FROM application_logs WHERE timestamp_ms < ?",
+                [cutoff],
+                |r| r.get(0),
+            )?;
+            let hour = first.map(|t| t / HOUR);
+            let mut moved = 0;
+            if let Some(h) = hour {
+                let condition = predicate(h);
+                let rows: i64 = db.conn.query_row(
+                    &format!("SELECT count(*) FROM application_logs WHERE {condition}"),
+                    [],
+                    |r| r.get(0),
+                )?;
+                // Give ongoing writes headroom for the COPY phase too.
+                if app.writer.small_managed && rows >= 131_072 {
+                    timing.checkpoint_mib =
+                        checkpoint_mib(app.backend.wal_bytes().unwrap_or(0), rows as u64);
+                    db.exec(&format!(
+                        "SET checkpoint_threshold='{}MiB'",
+                        timing.checkpoint_mib
+                    ))?;
+                    app.writer
+                        .stats
+                        .checkpoint_raised
+                        .store(true, Ordering::Relaxed);
+                }
+                if h < expire {
+                    expired += rows as u64;
+                } else {
+                    let previous = parts
+                        .iter()
+                        .position(|p| p.hour == h)
+                        .map(|i| parts.remove(i));
+                    let exporting = Instant::now();
+                    let part = save_hour(db, folder, h, rows, previous.as_ref(), app, &mut timing)?;
+                    timing.export_us = exporting.elapsed().as_micros() as u64;
+                    if let Some(prev) = previous {
+                        retired.extend(prev.paths(folder)?);
+                    }
+                    parts.push(part);
+                    moved = rows as u64;
+                }
+                self.throttle(app);
+                timing.wal_before = app.backend.wal_bytes().unwrap_or(0);
+                let deleting = Instant::now();
+                let deleted = db.update(
+                    &format!("DELETE FROM application_logs WHERE {condition}"),
+                    &[],
+                )?;
+                timing.delete_us = deleting.elapsed().as_micros() as u64;
+                ensure!(deleted as i64 == rows, "hot row count changed");
+            }
+            let changed = moved > 0 || !retired.is_empty();
+            if changed {
+                parts.sort_unstable_by_key(|p| p.hour);
+                let publishing = Instant::now();
+                publish(folder, &parts, ranges)?;
+                timing.publish_us = publishing.elapsed().as_micros() as u64;
+            }
+            if timing.checkpoint_mib > 0 && moved > 0 {
+                timing.commit_yield_us = self.yield_before_commit(&app.writer.stats, before);
+            }
+            committing = Instant::now();
+            Ok((hour, moved, expired, changed))
+        })?;
+        // An overlapping reader can still have seen the hot copy between
+        // manifest publication and commit. Invalidate in-flight fills too.
+        if result.0.is_some() {
+            timing.commit_us = committing.elapsed().as_micros() as u64;
+            timing.wal_after = app.backend.wal_bytes().unwrap_or(0);
+            self.stats.lock().unwrap().last_move = timing;
+            ranges.clear_pages();
+        }
+        // All readers of the old generation drained at the publication barrier.
+        for path in retired {
+            fs::remove_file(path)?;
+        }
+        Ok(result)
+    }
+}
+
+fn tenant_folder(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        other => {
+            ensure!(other?.is_dir(), "invalid tenant archive directory");
+            Ok(true)
+        }
+    }
+}
+fn predicate(hour: i64) -> String {
+    format!(
+        "timestamp_ms >= {} AND timestamp_ms < {}",
+        hour * HOUR,
+        (hour + 1) * HOUR
+    )
+}
+fn nonce() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("archive nonce unavailable"))?;
+    Ok(hex::encode(bytes))
+}
+fn verify(db: Db<'_>, folder: &Path, part: &Part) -> Result<()> {
+    let source = part.source(folder)?;
+    crate::log_keys::check_columns(db, &source)?;
+    let paths = part.paths(folder)?;
+    let mut total = 0;
+    for (i, path) in paths.iter().enumerate() {
+        let edge = |k: usize| part.hour * HOUR + HOUR * k as i64 / paths.len() as i64;
+        let (rows,valid):(i64,i64)=db.conn.query_row(
+            &format!("SELECT count(*),countif(timestamp_ms >= {} AND timestamp_ms < {}) FROM read_parquet({},hive_partitioning=false)",
+            edge(i),edge(i+1),sql_path(path)?),[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        ensure!(rows == valid, "invalid slice time range");
+        total += rows;
+    }
+    ensure!(total == part.rows, "archive verification failed");
+    Ok(())
+}
+
+fn save_hour(
+    db: Db<'_>,
+    folder: &Path,
+    hour: i64,
+    rows: i64,
+    previous: Option<&Part>,
+    app: &crate::Collector,
+    timing: &mut MoveTiming,
+) -> Result<Part> {
+    let tier = &app.tiering;
+    let count = if tier.delay_ms == 0 {
+        1
+    } else {
+        ((rows + previous.map_or(0, |p| p.rows) - 1) / 100_000 + 1).clamp(1, 12) as usize
+    };
+    let mut part = Part {
+        hour,
+        rows,
+        bytes: 0,
+        generation: Some(nonce()?),
+        slices: if count > 1 { vec![0; count] } else { vec![] },
+    };
+    {
+        let mut stats = tier.stats.lock().unwrap();
+        stats.active_hour = Some(hour);
+        stats.total = count;
+    }
+    let previous = previous.map(|p| p.source(folder)).transpose()?;
+    for (i, path) in part.paths(folder)?.into_iter().enumerate() {
+        ensure!(!path.try_exists()?, "duplicate generation");
+        tier.throttle(app);
+        let copying = Instant::now();
+        let edge = |k: usize| hour * HOUR + HOUR * k as i64 / count as i64;
+        let condition = format!(
+            "timestamp_ms >= {} AND timestamp_ms < {}",
+            edge(i),
+            edge(i + 1)
+        );
+        let mut select = format!("SELECT * FROM application_logs WHERE {condition}");
+        if let Some(old) = &previous {
+            // IDs are immutable including event time, so replay cannot
+            // straddle two slices. Repartition legacy hours on late writes.
+            let keep = format!(
+                "FROM {old} WHERE {condition} AND event_id NOT IN (SELECT event_id FROM application_logs WHERE {condition})"
+            );
+            let retained: i64 = db
+                .conn
+                .query_row(&format!("SELECT count(*) {keep}"), [], |r| r.get(0))?;
+            part.rows += retained;
+            select.push_str(&format!(" UNION ALL SELECT * {keep}"));
+        }
+        db.exec(&format!(
+            "COPY ({select}) TO {} (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 1, ROW_GROUP_SIZE 32768)",
+            sql_path(&path)?
+        ))?;
+        let file = File::open(&path)?;
+        file.sync_all()?;
+        let bytes = file.metadata()?.len();
+        if count > 1 {
+            part.slices[i] = bytes;
+        }
+        timing.max_slice_us = timing
+            .max_slice_us
+            .max(copying.elapsed().as_micros() as u64);
+        part.bytes += bytes;
+        tier.stats.lock().unwrap().done = i + 1;
+    }
+    verify(db, folder, &part)?;
+    Ok(part)
+}
+
+fn publish(folder: &Path, parts: &[Part], ranges: &EmptyRanges) -> Result<()> {
+    let pending = folder.join(format!("manifest-{}.partial", nonce()?));
+    let bytes = serde_json::to_vec(parts)?;
+    ensure!(bytes.len() <= 4 * 1024 * 1024, "archive manifest too large");
+    let mut file = File::create_new(&pending)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(pending, folder.join("manifest.json"))?;
+    #[cfg(unix)]
+    File::open(folder)?.sync_all()?;
+    let archive = Archive::open(folder)?;
+    ranges.publish(archive, false);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::Backend, writer};
+
+    #[test]
+    fn restoring_checkpoint_skips_active_maintenance_and_respects_sampling() -> Result<()> {
+        let mut session = Session::new(Backend::Embedded {
+            path: ":memory:".into(),
+            threads: 1,
+            memory: 256,
+            temp: 0,
+        });
+        let stats = writer::Stats::default();
+        let initial = session.run(|db| {
+            db.exec(writer::NORMAL_CHECKPOINT)?;
+            db.strings("SELECT current_setting('checkpoint_threshold')", &[])
+        })?;
+        let mut reader = session.reader()?;
+        let threshold =
+            |db: Db<'_>| db.strings("SELECT current_setting('checkpoint_threshold')", &[]);
+        reader.run(|db| db.exec("SET checkpoint_threshold='14MiB'"))?;
+        assert_ne!(session.run(threshold)?, initial);
+        stats.checkpoint_raised.store(true, Ordering::Relaxed);
+        stats.telemetry_batches.store(15, Ordering::Relaxed);
+        restore_checkpoint(&mut session, &stats);
+        assert!(stats.checkpoint_raised.load(Ordering::Relaxed));
+        stats.telemetry_batches.store(16, Ordering::Relaxed);
+        {
+            let _slot = MAINTENANCE.lock().unwrap();
+            restore_checkpoint(&mut session, &stats);
+            assert!(stats.checkpoint_raised.load(Ordering::Relaxed));
+        }
+        restore_checkpoint(&mut session, &stats);
+        assert!(!stats.checkpoint_raised.load(Ordering::Relaxed));
+        assert_eq!(reader.run(threshold)?, initial);
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_headroom_accounts_for_existing_wal_and_rounds_up() {
+        assert_eq!(checkpoint_mib(0, 0), 4);
+        assert_eq!(checkpoint_mib(0, 131_072), 5);
+        assert_eq!(checkpoint_mib(1, 131_072), 6);
+        assert_eq!(checkpoint_mib(MIB, 1_000_000), 13);
+        assert_eq!(checkpoint_mib(16 * MIB, 1_000_000), 24);
+        assert_eq!(checkpoint_mib(u64::MAX, u64::MAX), 24);
+    }
+}

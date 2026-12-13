@@ -243,6 +243,87 @@ pub fn traces(db: Db<'_>, filter: TraceQuery) -> Result<Value> {
     Ok(json!({"traces":items,"hasMore":has_more,"nextCursor":next}))
 }
 pub fn trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
+    // Each validated fragment writes its root and children atomically.
+    // Reconstruct complete traces from one indexed lookup. Incomplete
+    // fragments (e.g. after retention) and Quack use the summary tables.
+    if !db.remote
+        && let Some(detail) = indexed_trace(db, id)?
+    {
+        return Ok(Some(detail));
+    }
+    summary_trace(db, id)
+}
+
+fn indexed_trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
+    let mut spans=db.json(r#"
+        WITH selected AS MATERIALIZED (
+            SELECT * FROM spans WHERE trace_id=?
+        )
+        SELECT to_json(struct_pack(service:=s.service,instance:=s.instance,spanId:=span_id,
+          parentId:=parent_id,kind:=kind,component:=component,name:=name,
+          startMicros:=start_micros,durationMicros:=duration_micros,error:=error,tags:=tags_json::JSON,
+          root:=root_span_id,lang:=coalesce(p.language,'unknown')))::VARCHAR
+        FROM selected s LEFT JOIN processes p ON p.service=s.service AND p.instance=s.instance
+        ORDER BY start_micros,s.service,s.instance,span_id"#,&[text(id)])?;
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    let mut roots = Vec::new();
+    let mut services = std::collections::BTreeMap::new();
+    let mut fragments = std::collections::BTreeMap::new();
+    // Input is sorted by time and identity. A parentless fragment
+    // takes precedence even if clocks disagree between services.
+    let mut first = None;
+    let mut parentless = None;
+    for span in &mut spans {
+        let service = span["service"]
+            .as_str()
+            .context("missing span service")?
+            .to_owned();
+        let instance = span["instance"]
+            .as_str()
+            .context("missing span instance")?
+            .to_owned();
+        let fields = span.as_object_mut().context("invalid span")?;
+        let root = fields.remove("root").context("missing fragment root")?;
+        let language = fields.remove("lang").context("missing language")?;
+        services
+            .entry((service.clone(), instance.clone()))
+            .or_insert(language);
+        let found = fragments
+            .entry((
+                service,
+                instance,
+                root.as_str().context("invalid root")?.to_owned(),
+            ))
+            .or_insert(false);
+        if root == span["spanId"] {
+            *found = true;
+            first.get_or_insert_with(|| span["service"].clone());
+            if span["parentId"].as_str().is_none_or(str::is_empty) {
+                parentless.get_or_insert_with(|| span["service"].clone());
+            }
+        }
+        crate::slow_sql::hide_legacy(span);
+    }
+    for ((service, instance, root), found) in fragments {
+        if !found {
+            return Ok(None);
+        }
+        roots.push(json!({"service":service,"instance":instance,"rootSpanId":root}));
+    }
+    let services=services.into_iter().map(|((service,instance),language)|
+        json!({"service":service,"instance":instance,"language":language})).collect();
+    Ok(Some(trace_detail(
+        id,
+        parentless.or(first).context("missing root")?,
+        spans,
+        services,
+        roots,
+    )))
+}
+
+fn summary_trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
     let params = [text(id)];
     let roots=db.json(r#"
         SELECT to_json(struct_pack(service:=t.service,instance:=t.instance,rootSpanId:=t.root_span_id))::VARCHAR
@@ -275,6 +356,16 @@ pub fn trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
           WHERE s.trace_id=? ORDER BY s.service,s.instance
         )
     "#,&params)?;
+    Ok(Some(trace_detail(id, service, spans, services, roots)))
+}
+
+fn trace_detail(
+    id: &str,
+    service: Value,
+    spans: Vec<Value>,
+    services: Vec<Value>,
+    roots: Vec<Value>,
+) -> Value {
     let start = spans
         .first()
         .and_then(|s| s["startMicros"].as_i64())
@@ -290,12 +381,10 @@ pub fn trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
         })
         .max()
         .unwrap_or(start);
-    Ok(Some(
-        json!({"traceId":id,"service":service,"spans":spans,"services":services,"roots":roots,
+    json!({"traceId":id,"service":service,"spans":spans,"services":services,"roots":roots,
                     "podMetricsSupported":true,"requestLogsSupported":true,"applicationErrorsSupported":true,
                     "startMicros":start,"durationMicros":end.saturating_sub(start).max(0),
-                    "error":spans.iter().any(|s|s["error"]==true)}),
-    ))
+                    "error":spans.iter().any(|s|s["error"]==true)})
 }
 
 pub fn span_pod(
@@ -374,8 +463,10 @@ pub fn application_errors(db: Db<'_>, trace_id: &str, span_id: &str) -> Result<V
     let mut entries = db.json(
         r#"
         SELECT to_json(struct_pack(traceId:=l.trace_id,spanId:=l.span_id,eventId:=l.event_id,
-            timestamp:=l.timestamp_ms,level:='ERROR',logger:=l.logger,message:=l.message))::VARCHAR
-        FROM application_errors l
+            timestamp:=l.timestamp_ms,level:=l.level,logger:=l.logger,message:=l.message))::VARCHAR
+        FROM (SELECT *, 'ERROR' AS level FROM application_errors UNION ALL
+              SELECT trace_id,span_id,event_id,timestamp_ms,logger,message,level FROM application_logs
+              WHERE level IN ('ERROR','FATAL')) l
         WHERE l.trace_id=? AND l.span_id=? AND EXISTS (
             SELECT 1 FROM spans s WHERE s.trace_id=l.trace_id AND s.span_id=l.span_id
         )
@@ -577,6 +668,7 @@ pub fn counts(db: Db<'_>) -> Result<Value> {
           metrics:=(SELECT count(*) FROM metrics)+(SELECT count(*) FROM otlp_metric_points),events:=(SELECT count(*) FROM events),processes:=(SELECT count(*) FROM processes),
           alertRules:=(SELECT count(*) FROM alert_rules),alertEvents:=(SELECT count(*) FROM alert_events),
           requestLogs:=(SELECT count(*) FROM request_logs),
+          applicationLogs:=(SELECT count(*) FROM application_logs),
           applicationErrors:=(SELECT count(*) FROM application_errors)))::VARCHAR
     "#,&[])?.pop().unwrap())
 }
@@ -708,6 +800,35 @@ mod tests {
         assert_eq!(target["fromMs"], 700000);
         assert_eq!(target["toMs"], 1300850);
         assert!(span_pod(db, "trace", "span", "orders", "another")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_trace_matches_summary_for_reordered_fragments() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let db = Db {
+            conn: &conn,
+            remote: false,
+        };
+        db.exec(include_str!("schema.sql"))?;
+        db.exec("INSERT INTO traces VALUES
+            ('t','web','a','r','request',100,30,false,1,0),
+            ('t','app','b','s','stock',90,20,true,2,0),
+            ('t','app','b','x','async',120,20,false,1,0);
+            INSERT INTO spans SELECT trace_id,service,instance,root_span_id,root_span_id,
+                CASE WHEN root_name='request' THEN NULL ELSE 'r' END,
+                'ENTRY','http',root_name,start_micros,duration_micros,error,'{}' FROM traces;
+            INSERT INTO spans VALUES ('t','app','b','s','j','s','EXIT','jdbc','sensitive',115,5,false,'{}');
+            INSERT INTO processes(service,instance,language,last_seen_ms,payload_json) VALUES ('web','a','java',1,'{}')")?;
+        let indexed = indexed_trace(db, "t")?.unwrap();
+        assert_eq!(indexed, summary_trace(db, "t")?.unwrap());
+        assert_eq!(indexed["service"], "web");
+        assert_eq!(indexed["durationMicros"], 50);
+        assert!(!indexed.to_string().contains("sensitive"));
+        db.exec("DELETE FROM spans WHERE span_id='s'")?;
+        assert!(indexed_trace(db, "t")?.is_none());
+        assert_eq!(trace(db, "t")?, summary_trace(db, "t")?);
+        assert!(trace(db, "absent")?.is_none());
         Ok(())
     }
 

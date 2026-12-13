@@ -15,6 +15,8 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
+pub const NORMAL_CHECKPOINT: &str = "SET checkpoint_threshold='4MiB'";
+
 type Reply = oneshot::Sender<Result<Value>>;
 type Action = Box<dyn FnOnce(Db<'_>) -> Result<Value> + Send>;
 
@@ -30,6 +32,7 @@ enum Work {
 
 #[derive(Default)]
 pub struct Stats {
+    pub empty_logs: crate::log_search::EmptyRanges,
     pub timing: Arc<crate::timing::Timings>,
     pub committed_without_receiver: AtomicU64,
     pub depth: AtomicU64,
@@ -41,6 +44,9 @@ pub struct Stats {
     pub failed: AtomicU64,
     pub rejected: AtomicU64,
     pub telemetry_batches: AtomicU64,
+    pub checkpoint_raised: std::sync::atomic::AtomicBool,
+    pub executing: std::sync::atomic::AtomicBool,
+    pub last_slow_batch: std::sync::Mutex<Option<Instant>>,
     pub trace_appends: AtomicU64,
     pub trace_fallbacks: AtomicU64,
     pub last_batch_wait_us: AtomicU64,
@@ -60,21 +66,46 @@ pub struct Writer {
     pub bytes: usize,
     pub batch: usize,
     pub flush: usize,
+    pub small_managed: bool,
     timeout: Duration,
 }
 
 impl Writer {
-    pub fn start(backend: Backend, bytes: usize, limit: usize) -> Result<(Self, Session)> {
+    pub fn start(
+        backend: Backend,
+        bytes: usize,
+        limit: usize,
+        archive: crate::log_archive::Archive,
+        managed: bool,
+    ) -> Result<(Self, Session)> {
         let batch = crate::setting("MINI_WRITE_BATCH_SIZE", 500, 1, 4000)?;
         let flush = crate::setting("MINI_WRITE_FLUSH_MS", 10, 0, 1000)?;
         let timeout =
             Duration::from_millis(
                 crate::setting("MINI_WRITE_TIMEOUT_MS", 10_000, 100, 60_000)? as u64,
             );
+        // Small managed databases share memory between ART indexes, log
+        // scans and archival. Bound dirty pages sooner and let large hour
+        // deletes use the WAL instead of blocking every concurrent commit.
+        let small_managed = managed
+            && matches!(
+                &backend,
+                Backend::Embedded {
+                    memory: 1..=384,
+                    ..
+                }
+            );
         let mut session = Session::new(backend);
         let direct = session.run(|db| {
             db.initialize()?;
-            ingest::init_writer(db)
+            if small_managed {
+                db.exec(NORMAL_CHECKPOINT)?;
+                db.exec(
+                    "SET auto_checkpoint_skip_wal_threshold=67108864;
+                         SET max_vacuum_tasks=1",
+                )?;
+            }
+            ingest::init_writer(db, managed)
         })?;
         let reader = session.reader()?;
         let capacity = crate::setting("MINI_ALERT_QUEUE_CAPACITY", 8, 0, 256)?;
@@ -85,7 +116,20 @@ impl Writer {
         };
         let connections = session.opened.clone();
         let (send, recv) = mpsc::sync_channel(limit);
-        let stats = Arc::new(Stats::default());
+        let stats = Arc::new(Stats {
+            empty_logs: crate::log_search::EmptyRanges::new(archive),
+            ..Stats::default()
+        });
+        if !session.backend.remote() {
+            session.run(|db| stats.empty_logs.initialize_bounds(db))?;
+            stats
+                .empty_logs
+                .set_budget(crate::setting("MINI_LOG_PAGE_CACHE_KIB", 4096, 0, 16384)? * 1024);
+        }
+        let hours = crate::setting("MINI_LOG_HINT_HOURS", 0, 0, 24)?;
+        if hours > 0 {
+            session.run(|db| stats.empty_logs.warm(db, hours))?;
+        }
         let worker_stats = stats.clone();
         let worker = std::thread::Builder::new()
             .name("mini-apm-writer".into())
@@ -111,6 +155,7 @@ impl Writer {
                 bytes,
                 batch,
                 flush,
+                small_managed,
                 timeout,
             },
             reader,
@@ -207,7 +252,7 @@ fn run(
     recv: Receiver<Work>,
     stats: &Stats,
     max: usize,
-    direct: bool,
+    mut direct: ingest::Layout,
     flush: Duration,
 ) {
     let mut pending = None;
@@ -216,11 +261,22 @@ fn run(
             Work::Action(action, reply) => {
                 stats.depth.fetch_sub(1, Ordering::Relaxed);
                 let result = session.run(|db| db.transaction(action));
+                stats.empty_logs.clear_pages();
                 observe(stats, &result, 1, false);
                 let _ = reply.send(result);
             }
             first @ Work::Telemetry { queued, .. } => {
-                let deadline = Instant::now() + flush;
+                // Charge queue time to the flush budget. Already batched
+                // HTTP bodies only need a short window to pair with peers.
+                let bulk = matches!(&first, Work::Telemetry {items, ..}
+                    if items.len() > 1 || items.iter().any(|(_, node)|
+                        node.get("entries").and_then(Value::as_array).is_some_and(|v| v.len() >= 16)));
+                let deadline = queued
+                    + if bulk && !session.backend.remote() {
+                        flush.min(Duration::from_millis(2))
+                    } else {
+                        flush
+                    };
                 let mut batch = vec![first];
                 while batch.len() < max {
                     let result =
@@ -234,6 +290,7 @@ fn run(
                         Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                stats.executing.store(true, Ordering::Relaxed);
                 stats.depth.fetch_sub(batch.len() as u64, Ordering::Relaxed);
                 // Time since the first request in this batch entered the queue,
                 // including coalescing. Track execution separately through commit.
@@ -249,7 +306,40 @@ fn run(
                         }
                         _ => unreachable!(),
                     });
-                    ingest::write(db, items, direct, &mut mode, &stats.timing)
+                    if items
+                        .clone()
+                        .any(|(kind, _)| matches!(kind, Kind::ApplicationErrors))
+                    {
+                        stats.empty_logs.legacy_arriving();
+                    }
+                    let links = items
+                        .clone()
+                        .filter(|(kind, _)| matches!(kind, Kind::Trace | Kind::OtlpSpan))
+                        .filter_map(|(_, node)| node["traceId"].as_str());
+                    let mut logs = items
+                        .clone()
+                        .filter(|(kind, _)| {
+                            matches!(
+                                kind,
+                                Kind::ApplicationLogs | Kind::RequestLogs | Kind::ApplicationErrors
+                            )
+                        })
+                        .flat_map(|(kind, node)| {
+                            node["entries"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(move |row| (kind, row))
+                        })
+                        .peekable();
+                    let result = ingest::write(db, items, &mut direct, &mut mode, &stats.timing);
+                    // Invalidate prior misses and overlapping in-flight scans
+                    // before releasing the write acknowledgement.
+                    stats.empty_logs.spans_changed(links);
+                    if result.is_ok() && logs.peek().is_some() {
+                        stats.empty_logs.committed(logs);
+                    }
+                    result
                 });
                 if mode == ingest::TraceWrite::Fallback {
                     stats.trace_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -257,6 +347,10 @@ fn run(
                     stats.trace_appends.fetch_add(1, Ordering::Relaxed);
                 }
                 let elapsed = began.elapsed().as_micros() as u64;
+                if elapsed + wait >= 30_000 {
+                    *stats.last_slow_batch.lock().unwrap() = Some(Instant::now());
+                }
+                stats.executing.store(false, Ordering::Relaxed);
                 stats.last_batch_run_us.store(elapsed, Ordering::Relaxed);
                 stats.max_batch_run_us.fetch_max(elapsed, Ordering::Relaxed);
                 observe(stats, &result, batch.len() as u64, true);
@@ -275,6 +369,7 @@ fn run(
                             .fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                crate::log_tiering::restore_checkpoint(&mut session, stats);
             }
         }
     }
@@ -315,7 +410,7 @@ mod tests {
         });
         let direct = session.run(|db| {
             db.initialize()?;
-            ingest::init_writer(db)
+            ingest::init_writer(db, false)
         })?;
         let stats = Stats::default();
         let (send, recv) = mpsc::sync_channel(2);

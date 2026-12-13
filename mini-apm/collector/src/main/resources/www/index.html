@@ -485,6 +485,90 @@ body:not(.can-io) #io-panel,body:not(.can-io) .process-host-link {display:none}
  .sql-group .sql-stat:nth-child(-n+3) {grid-column:span 3}
  .sql-detail .sql-call {font-size:13px;gap:6px}
 }
+/* The Java demo shares this page, but only Rust advertises dedicated log search. */
+html:not([data-log-search]) [data-nav="logs"] { display:none; }
+@media(min-width:769px) { .sidebar { overflow-y:auto; } }
+.log-primary { display:grid; grid-template-columns:minmax(130px,1fr) minmax(128px,1fr) minmax(112px,.8fr) minmax(175px,2.2fr) auto; gap:12px; align-items:end; }
+#log-summary { overflow-wrap:anywhere; min-width:0; }
+.log-more { margin-top:12px; }
+.log-more summary { cursor:pointer; color:var(--primary); width:fit-content; font-weight:600; }
+.log-fields { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-top:12px; }
+.log-row { display:grid; grid-template-columns:174px minmax(0,1fr) auto; gap:16px; align-items:start; padding:16px 18px; border-top:1px solid var(--border); }
+.log-row:hover { background:#f9faff; }
+.log-stamp { display:flex; align-items:flex-start; flex-direction:column; gap:6px; }
+.badge.log-debug { color:#454f68; background:#eef1f7; }
+.badge.log-info { color:#2158a9; background:#eaf3ff; }
+.log-stamp time { font-size:12px; color:#475467; }
+.log-context { display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px; font-size:12px; line-height:18px; color:#475467; }
+.log-context strong { color:var(--text); font-size:14px; }
+.log-row p,.log-context { overflow-wrap:anywhere; }
+.log-row p { white-space:pre-wrap; margin:6px 0; line-height:21px; font-size:13px; }
+.log-row mark { color:#713b12; background:#fef0c7; border-radius:3px; }
+.log-row a { text-decoration:none; color:var(--primary); }
+.log-row .trace-id { font-size:12px; }
+.log-row .btn,#logs-page .btn { min-height:40px; }
+.log-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.log-archive { color:#00637a; background:#e6f7fa; }
+#log-window { width:min(960px,96vw); padding:0; border:1px solid var(--border); border-radius:14px; color:var(--text); box-shadow:var(--shadow); }
+#log-expand[hidden] { display:none; }
+#log-window::backdrop { background:rgb(13 24 47 / 40%); }
+#log-window .card-head div { flex:1; min-width:190px; overflow-wrap:anywhere; }
+#log-nearby { overflow:auto; max-height:60vh; overscroll-behavior:contain; }
+.log-neighbor { padding:12px 18px; display:grid; grid-template-columns:176px minmax(0,1fr); gap:8px 14px; border-top:1px solid var(--border); }
+.log-neighbor[aria-current] { box-shadow:inset 4px 0 var(--primary); background:#eef2ff; }
+.log-neighbor p { margin-top:4px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
+#log-window .context-foot { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; padding:10px 18px; gap:8px; border-top:1px solid var(--border); }
+#logs-page .card-head { border:0; flex-wrap:wrap; }
+#logs-page .card-head .muted { font-size:12px; }
+#logs-page .pagination { flex-wrap:wrap; }
+#logs-page input,#logs-page select { width:100%; height:40px; }
+#log-limit { width:auto!important; }
+#logs-page .field label { color:#475467; }
+#logs-page .state { padding:36px 16px; }
+#logs-page .state svg { display:block; margin:0 auto 12px; }
+#logs-page .state .btn { margin-top:12px; }
+@media(max-width:1150px) {
+ .log-primary,.log-fields { grid-template-columns:repeat(2,minmax(0,1fr)); }
+ .log-primary .btn-group { grid-column:1/-1; }
+ .log-row { grid-template-columns:minmax(0,1fr) auto; gap:8px; }
+ .log-stamp { flex-direction:row; align-items:center; flex-wrap:wrap; grid-column:1/-1; }
+}
+@media(max-width:768px) {
+ .log-row,.log-neighbor { grid-template-columns:minmax(0,1fr); padding:14px; }
+ .log-row a { justify-self:start; }
+ .log-primary .field:nth-child(1),.log-primary .field:nth-child(4),.log-fields .log-wide { grid-column:1/-1; }
+ #logs-page .pagination { padding:12px; }
+ #logs-page .pagination .btn-group { gap:6px; }
+ .node-title { flex-wrap:wrap; }
+}
+#sys-tiers .card-head,.tier-line {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 16px}
+.tier-layout {display:grid;grid-template-columns:1.15fr 1fr;font-variant-numeric:tabular-nums}
+.tier-pane {min-width:0;padding:16px 18px;display:grid;align-content:start;gap:12px}
+.tier-pane + .tier-pane {border-left:1px solid var(--border)}
+.tier-capacity {display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.tier-capacity strong {display:block;font:600 22px/32px ui-monospace,monospace;letter-spacing:-.6px}
+.tier-capacity small,#sys-tiers .muted {font-size:13px;color:var(--muted)}
+.tier-track {height:9px;background:var(--subtle);display:flex;border-radius:5px;overflow:hidden;gap:2px}
+.tier-hot,.tier-cold {display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:7px;background:var(--primary)}
+.tier-cold {background:var(--accent)}
+.tier-track i {margin:0;height:100%;width:auto;border-radius:0}
+.tier-mode {font-size:13px;font-weight:600;border-radius:6px;color:var(--primary-hover);background:#eef2ff;padding:3px 9px}
+.tier-stage {background:var(--subtle);padding:10px 12px;border-radius:8px;display:grid;gap:6px}
+.tier-stage progress {accent-color:var(--primary);width:100%;height:10px}
+.tier-stage strong {color:var(--success)}
+.tier-stage .warn {color:var(--warning)}
+.tier-stage .fail {color:var(--error)}
+.tier-pane .btn {text-decoration:none}
+@media(max-width:960px){
+  .tier-layout {grid-template-columns:1fr}
+  .tier-pane + .tier-pane {border-left:0;border-top:1px solid var(--border)}
+}
+@media(max-width:520px){
+  .tier-pane {padding:12px}
+  .tier-capacity strong {font-size:18px}
+  .tier-line {gap:4px 8px}
+  #sys-tiers .card-head {padding:12px}
+}
 </style>
 </head>
 <body>
@@ -494,6 +578,7 @@ body:not(.can-io) #io-panel,body:not(.can-io) .process-host-link {display:none}
     <button data-nav="overview" class="active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>总览大盘</button>
     <button data-nav="topology"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="8" r="3"/><circle cx="12" cy="19" r="3"/><path d="M8.6 7.2l6.8.5M7.4 8.7l3.2 7.3M16.6 10.6l-3 6.5"/></svg>服务拓扑</button>
     <button data-nav="traces"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12M7 12h14M5 19h10"/></svg>调用链</button>
+    <button data-nav="logs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 5h16M4 10h8M4 15h5M4 20h6"/><circle cx="17" cy="16" r="4"/><path d="m20 19 2 2"/></svg>日志中心</button>
     <button data-nav="metrics"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 12 7 12 10 4 14 20 17 12 21 12"/></svg>运行时指标</button>
     <button data-nav="infrastructure"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M6 7h2m-2 10h2"/></svg>基础设施</button>
     <button data-nav="alerts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0112 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10 21a2 2 0 004 0"/></svg>告警中心<span id="alert-badge" class="nav-badge hidden">0</span></button>
@@ -527,6 +612,64 @@ body:not(.can-io) #io-panel,body:not(.can-io) .process-host-link {display:none}
       <div class="page-head"><div><h1>服务拓扑</h1><p class="muted">基于真实跨服务 span 与 JDBC 调用的依赖关系</p></div><div class="btn-group"><select id="topo-range" aria-label="时间范围"><option value="15m">最近 15 分钟</option><option value="1h" selected>最近 1 小时</option><option value="24h">最近 24 小时</option><option value="7d">最近 7 天</option></select><button id="topo-reload" class="btn">刷新</button></div></div>
       <div id="topo-error-state" class="hidden"></div>
       <div class="topo-layout"><div class="card" style="overflow:hidden"><svg id="topo-svg" class="topo-svg" viewBox="0 0 1000 560" role="img" aria-label="服务依赖拓扑图"></svg><div id="topo-empty" class="state hidden"><strong>当前时间范围没有调用数据</strong>请产生请求或扩大时间范围。</div></div><aside id="topo-inspector" class="card inspector"><div class="muted">点击节点或连线查看详情</div></aside></div>
+    </section>
+    <section id="logs-page" class="hidden">
+      <div class="page-head"><div><h1>日志中心</h1><p class="muted">按正文、级别和服务搜索应用日志，有调用链时可直接查看对应节点。</p></div></div>
+      <form id="log-search" class="card filter-card" autocomplete="off">
+        <div class="log-primary">
+          <div class="field"><label for="log-range">时间范围</label><select id="log-range">
+            <option value="15m">最近 15 分钟</option><option value="1h" selected>最近 1 小时</option><option value="24h">最近 24 小时</option><option value="custom">自定义</option>
+          </select></div>
+          <div class="field"><label for="log-kind">日志类型</label><select id="log-kind">
+            <option value="application" selected>应用日志</option><option value="request">请求日志</option><option value="all">全部日志</option>
+          </select></div>
+          <div class="field"><label for="log-level">日志级别</label><select id="log-level">
+            <option value="">全部级别</option><option value="WARN,ERROR,FATAL">WARN 及以上</option><option value="ERROR,FATAL">ERROR 及以上</option><option>TRACE</option><option>DEBUG</option><option>INFO</option><option>WARN</option><option>ERROR</option><option>FATAL</option>
+          </select></div>
+          <div class="field"><label for="log-q">日志正文或请求路径</label><input type="search" id="log-q" maxlength="256" placeholder="Order processing"></div>
+          <div class="btn-group"><button class="btn primary" type="submit">搜索</button><button class="btn" type="button" id="log-reset">重置</button></div>
+        </div>
+        <div id="log-custom" class="log-fields hidden">
+          <div class="field log-wide"><label for="log-from">开始时间</label><input id="log-from" type="datetime-local" step="0.001"></div>
+          <div class="field log-wide"><label for="log-to">结束时间</label><input id="log-to" type="datetime-local" step="0.001"></div>
+        </div>
+        <details id="log-more" class="log-more"><summary>更多筛选</summary>
+          <div class="log-fields">
+            <div class="field"><label for="log-service">服务</label><input id="log-service" maxlength="256" placeholder="demo-order"></div>
+            <div class="field"><label for="log-instance">实例</label><input id="log-instance" maxlength="256"></div>
+            <div class="field log-wide"><label for="log-status">HTTP 状态码</label><input id="log-status" type="number" min="100" max="599" placeholder="500"></div>
+            <div class="field log-wide"><label for="log-match">匹配方式</label><select id="log-match">
+              <option value="">连续文本</option><option value="zh">中文分词（全部）</option>
+              <option value="terms">全部词（空格分隔）</option><option value="any">任一词（空格分隔）</option>
+            </select></div>
+            <div class="field log-wide"><label for="log-exclude">排除连续文本</label><input type="search" id="log-exclude" maxlength="256"></div>
+            <div class="field log-wide"><label for="log-logger">Logger</label><input id="log-logger" maxlength="256" placeholder="demo.order.OrderController"></div>
+            <div class="field log-wide"><label for="log-traceId">Trace ID</label><input class="mono" id="log-traceId" maxlength="32" pattern="[a-fA-F0-9]{32}"></div>
+            <div class="field log-wide"><label for="log-spanId">Span ID</label><input class="mono" id="log-spanId" maxlength="16" pattern="[a-fA-F0-9]{16}"></div>
+          </div>
+        </details>
+      </form>
+      <dialog id="log-window" aria-labelledby="log-window-title">
+        <div class="card-head">
+          <div><h2 id="log-window-title">日志上下文</h2><p id="log-origin" class="muted"></p></div>
+          <button id="log-close" class="btn small" autofocus>关闭</button>
+        </div>
+        <div id="log-context-error" role="alert" class="hidden"></div>
+        <div id="log-nearby" tabindex="0"></div>
+        <div class="context-foot">
+          <span id="log-position" aria-live="polite"></span>
+          <button id="log-expand" class="btn small">前后各 50 条</button>
+        </div>
+      </dialog>
+      <div id="log-error" role="alert" class="hidden"></div>
+      <section class="card" aria-labelledby="log-results">
+        <div class="card-head"><h2 id="log-results">搜索结果</h2><span class="muted" id="log-summary" aria-live="polite"></span></div>
+        <div id="log-rows"></div>
+        <div class="pagination"><span class="muted" id="log-page"></span><div class="btn-group">
+          <select id="log-limit" aria-label="每页条数"><option>10</option><option>25</option><option selected>50</option><option>100</option></select>
+          <button id="log-prev" class="btn small">上一页</button><button id="log-next" class="btn small">下一页</button>
+        </div></div>
+      </section>
     </section>
     <section id="traces-page" class="hidden">
       <div id="trace-list-view">
@@ -701,9 +844,10 @@ body:not(.can-io) #io-panel,body:not(.can-io) .process-host-link {display:none}
       <div class="page-head"><div><h1>系统与存储</h1><p class="muted">收集端与 DuckDB 存储健康、数据保留</p></div><button id="sys-reload" class="btn">刷新</button></div>
       <div id="sys-error-state" class="hidden"></div>
       <div id="sys-cards" class="sys-grid"></div>
+      <section id="sys-tiers" class="card section-card hidden" aria-labelledby="tier-title"></section>
       <section id="sys-queues" class="card section-card hidden"></section>
       <div class="card section-card"><div class="card-head"><h2>数据量</h2></div><div id="sys-counts" class="count-grid"></div></div>
-      <div class="card section-card"><div class="card-head"><h2>数据保留（手动清理）</h2><span class="muted">不会自动清理，需手动确认</span></div><form id="purge-form" class="rule-form" style="grid-template-columns:minmax(0,200px) auto 1fr"><div class="field"><label for="purge-hours">清理多少小时之前的数据</label><input id="purge-hours" type="number" min="1" max="8760" value="168"></div><div class="field"><button class="btn" type="submit">执行清理</button></div><div class="muted" id="purge-result"></div></form></div>
+      <div class="card section-card"><div class="card-head"><h2>数据保留（手动清理）</h2><span class="muted" id="purge-note">手动清理需确认</span></div><form id="purge-form" class="rule-form" style="grid-template-columns:minmax(0,200px) auto 1fr"><div class="field"><label for="purge-hours">清理多少小时之前的数据</label><input id="purge-hours" type="number" min="1" max="8760" value="168"></div><div class="field"><button class="btn" type="submit">执行清理</button></div><div class="muted" id="purge-result"></div></form></div>
       <div class="card section-card"><div class="card-head"><h2>最近平台事件</h2></div><div class="table-wrap"><table><thead><tr><th>时间</th><th>服务</th><th>类型</th><th>消息</th></tr></thead><tbody id="sys-events"></tbody></table></div><div id="sys-events-empty" class="state hidden"><strong>暂无平台事件</strong></div></div>
     </section>
   </main>
@@ -720,6 +864,50 @@ const language = [requestedLanguage, savedLanguage].find(v => v === 'en' || v ==
 const english = language === 'en';
 document.documentElement.lang = language;
 const messages = {
+  "匹配方式": "Match",
+  "连续文本": "Exact phrase",
+  "中文分词（全部）": "Chinese (all tokens)",
+  "任一词（空格分隔）": "Any term (spaces)",
+  "WARN 及以上": "WARN+",
+  "ERROR 及以上": "ERROR+",
+  "排除连续文本": "Exclude phrase",
+  "请检查筛选条件，中文分词最多 8 个词。": "Check filters. Chinese search accepts up to 8 tokens.",
+  "全部词（空格分隔）": "All terms (spaces)",
+  "请输入最多 8 个词，用空格分隔。": "Enter up to 8 space-separated terms.",
+  "日志中心": "Logs",
+  "按正文、级别和服务搜索应用日志，有调用链时可直接查看对应节点。": "Find application logs by message, level and service. Open the linked span when available.",
+  "应用日志": "Application logs",
+  "日志级别": "Log level",
+  "全部级别": "All levels",
+  "无链路": "No trace",
+  "关闭": "Close",
+  "上下文": "Context",
+  "日志上下文": "Log context",
+  "当前日志": "Selected",
+  "冷归档": "Archived",
+  "同一服务和实例 · 前后 5 分钟 · 时间正序": "Same service and instance · ±5 minutes · Oldest first",
+  "前后各 50 条": "Show up to 50 each way",
+  "日志已过期或实例无法定位。": "This log is unavailable or its instance could not be resolved.",
+  "加载上下文失败，请重试。": "Could not load context. Try again.",
+  "日志类型": "Log type",
+  "全部日志": "All logs",
+  "日志正文或请求路径": "Log message or request path",
+  "搜索": "Search",
+  "更多筛选": "More filters",
+  "搜索结果": "Results",
+  "查看链路": "View trace",
+  "未找到节点": "Span not found",
+  "节点不唯一，无法确定日志归属。": "Multiple spans share this ID. Log attribution is unavailable.",
+  "节点不唯一": "Ambiguous span",
+  "清除筛选": "Clear filters",
+  "没有符合条件的日志": "No matching logs",
+  "请检查时间范围、日志类型和筛选条件。": "Check the time range, log type and filters.",
+  "请检查筛选条件和 ID 格式。": "Check filters and ID formats.",
+  "请重新登录或检查查询权限。": "Sign in again or check your query permissions.",
+  "日志查询失败，请缩短时间范围或重试。": "Log search failed. Try a shorter time range or retry.",
+  "请选择不超过 24 小时的有效时间范围。": "Choose a valid time range of up to 24 hours.",
+  "查看关联日志": "Related logs",
+  "返回日志": "Back to logs",
   "请求时段的 Pod 指标": "Pod metrics at request time",
   "缺少 Pod UID": "Pod UID unavailable",
   "请求时段没有该 Pod 的采样": "No samples for this Pod in the request window",
@@ -853,7 +1041,7 @@ const messages = {
   "收集端与 DuckDB 存储健康、数据保留": "Collector health, DuckDB storage and retention",
   "数据量": "Record counts",
   "数据保留（手动清理）": "Data retention (manual purge)",
-  "不会自动清理，需手动确认": "Manual confirmation required",
+  "手动清理需确认": "Manual confirmation required",
   "清理多少小时之前的数据": "Delete data older than (hours)",
   "执行清理": "Purge data",
   "最近平台事件": "Recent platform events",
@@ -1139,8 +1327,8 @@ function hideError(id) { $(id).classList.add('hidden'); }
 function hashFor(page, params = {}) { const q=new URLSearchParams(); Object.entries(params).forEach(([k,v])=>{if(v!==undefined&&v!==null&&v!=='')q.set(k,v);}); return '#'+page+(q.toString()?'?'+q:''); }
 function parseHash() { const raw=location.hash.slice(1)||'overview'; if(raw.startsWith('trace='))return{page:'trace',id:raw.slice(6),params:new URLSearchParams()}; const [page,query='']=raw.split('?'); return{page,params:new URLSearchParams(query)}; }
 function navigate(hash) { if(location.hash===hash){route();}else{location.hash=hash;} }
-const PAGES = ['overview','topology','traces','metrics','infrastructure','alerts','processes','system'];
-const PAGE_TITLES = {infrastructure:uiText('基础设施'),overview:uiText('总览大盘'),topology:uiText('服务拓扑'),traces:uiText('调用链'),metrics:uiText('运行时指标'),alerts:uiText('告警中心'),processes:uiText('进程'),system:uiText('系统与存储')};
+const PAGES = ['overview','topology','traces','logs','metrics','infrastructure','alerts','processes','system'];
+const PAGE_TITLES = {logs:uiText('日志中心'),infrastructure:uiText('基础设施'),overview:uiText('总览大盘'),topology:uiText('服务拓扑'),traces:uiText('调用链'),metrics:uiText('运行时指标'),alerts:uiText('告警中心'),processes:uiText('进程'),system:uiText('系统与存储')};
 function setPage(page) { PAGES.forEach(p=>$(p+'-page').classList.toggle('hidden',p!==page)); document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===page)); $('breadcrumb').textContent=PAGE_TITLES[page]||page; }
 function timeRange(range, fromId, toId) { const now=Date.now(); if(range==='custom'){const from=$(fromId).value?new Date($(fromId).value).getTime():now-3600000;const to=$(toId).value?new Date($(toId).value).getTime():now;return[from,to];} const span=({'15m':900000,'1h':3600000,'24h':86400000})[range]||3600000;return[now-span,now]; }
 function currentTraceParams() { const range=$('trace-range').value; const [from,to]=timeRange(range,'trace-from','trace-to'); return {range,service:$('trace-service').value,error:$('trace-error').value,minDurationMs:$('trace-min').value,maxDurationMs:$('trace-max').value,q:$('trace-q').value,limit:$('trace-limit').value,fromMicros:from*1000,toMicros:to*1000,participantService:$('trace-participant-service').value,participantInstance:$('trace-participant-instance').value}; }
@@ -1190,10 +1378,259 @@ async function loadTraceList() { const request=++state.request; hideError('trace
 function renderTraceRows() { const body=$('trace-rows');clear(body);state.traces.forEach(t=>{const tr=el('tr');tr.tabIndex=0;tr.setAttribute('aria-label',uiText('打开链路 ')+t.traceId);tr.onclick=()=>openTrace(t.traceId);tr.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();openTrace(t.traceId);}};
   tr.append(el('td','muted',fmtTime(t.startMicros/1000))); const name=el('td','trace-name',t.rootName);name.title=t.rootName;tr.append(name);tr.append(el('td','',t.service));tr.append(el('td','num-cell',fmtDuration(t.durationMicros)));tr.append(el('td','num-cell',t.serviceCount));tr.append(el('td','num-cell',t.spanCount));const badge=el('span','badge '+(t.error?'error':'ok'),t.error?uiText('错误'):uiText('正常'));const status=el('td');status.append(badge);tr.append(status);const id=el('button','trace-id',shortId(t.traceId));id.title=uiText('复制 ')+t.traceId;id.onclick=e=>{e.stopPropagation();copyText(t.traceId);};const cell=el('td');cell.append(id);tr.append(cell);body.append(tr);
  }); $('trace-empty').classList.toggle('hidden',state.traces.length>0); $('trace-prev').disabled=state.cursorHistory.length===0;$('trace-next').disabled=!state.hasMore; $('trace-page-info').textContent=state.cursor?uiText('历史页 · 游标分页'):uiText('最新一页 · ')+state.traces.length+uiText(' 条'); }
+// Keep free text and pagination tokens in this tab, never in shared URLs.
+const logEnabled=document.documentElement.hasAttribute('data-log-search');
+const logState={filters:null,starts:[null],next:null,controller:null,back:null};
+function logControls(){
+  const custom=$('log-range').value==='custom',kind=$('log-kind').value;
+  $('log-custom').classList.toggle('hidden',!custom);
+  for(const key of ['from','to']) {
+    const input=$('log-'+key);
+    input.disabled=!custom;input.required=custom;
+  }
+  $('log-status').disabled=kind==='application'||!!$('log-logger').value.trim()||!!$('log-level').value;
+  $('log-level').disabled=$('log-logger').disabled=kind==='request'||!!$('log-status').value;
+}
+function logBadge(level){
+  const tone=level==='WARN'?'warn':['ERROR','FATAL'].includes(level)?'error':level==='INFO'?'log-info':'log-debug';
+  return el('span','badge '+tone,level);
+}
+async function showLogContext(row,limit=10){
+  const dialog=$('log-window'),list=$('log-nearby'),more=$('log-expand'),position=$('log-position');
+  logState.context?.abort();
+  const controller=new AbortController();
+  logState.context=controller;
+  if(!dialog.open){
+    list.replaceChildren();
+    dialog.showModal();
+  }
+  hideError('log-context-error');
+  $('log-origin').textContent=row.service+' / '+row.instance+' · '+uiText('同一服务和实例 · 前后 5 分钟 · 时间正序');
+  position.textContent=uiText('正在加载')+'…';
+  more.hidden=true;
+  list.setAttribute('aria-busy','true');
+  const {kind,eventId,timestamp}=row;
+  try{
+    const data=await api('/api/logs/context',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({kind,eventId,timestamp,limit}),signal:controller.signal});
+    if(controller.signal.aborted)return;
+    const i=data.anchorIndex,n=data.logs.length;
+    list.replaceChildren(...data.logs.map((r,j)=>{
+      const entry=el('article','log-neighbor'),stamp=el('div','log-stamp');
+      stamp.append(el('time','mono',fmtTime(r.timestamp,true)),logBadge(r.level));
+      if(j===i){
+        entry.setAttribute('aria-current','true');
+        stamp.append(el('strong','',uiText('当前日志')));
+      }
+      const body=el('div'),meta=el('div','log-context');
+      meta.append(el('code','mono',r.logger));
+      if(r.archived)meta.append(el('span','badge log-archive',uiText('冷归档')));
+      if(r.traceId)meta.append(el('span','mono','Trace '+shortId(r.traceId)));
+      body.append(meta,el('p','mono',r.message));
+      entry.append(stamp,body);
+      return entry;
+    }));
+    if(!n){position.textContent=uiText('日志已过期或实例无法定位。');return;}
+    more.hidden=limit>=50||!(data.hasEarlier||data.hasLater);
+    more.onclick=()=>showLogContext(row,50);
+    const left=i+(data.hasEarlier?'+':''),right=(n-1-i)+(data.hasLater?'+':'');
+    position.textContent=english?left+' earlier · '+right+' later':'之前 '+left+' 条 · 之后 '+right+' 条';
+    const current=list.children[i];
+    list.scrollTop=current.offsetTop-list.offsetTop-Math.max(0,(list.clientHeight-current.offsetHeight)/2);
+    list.focus({preventScroll:true});
+  }catch(e){
+    if(controller.signal.aborted)return;
+    position.textContent='';
+    showError('log-context-error',uiText('加载上下文失败，请重试。'),()=>showLogContext(row,limit));
+  }finally{
+    if(!controller.signal.aborted)list.removeAttribute('aria-busy');
+  }
+}
+function logRow(row){
+  const item=el('article','log-row'),app=row.kind!=='request';
+  const stamp=el('div','log-stamp'),bad=app?['ERROR','FATAL'].includes(row.level):row.status>=400;
+  const badge=app?logBadge(row.level):el('span','badge '+(bad?'error':'ok'),'HTTP '+row.status);
+  badge.prepend(el('span','dot'));
+  stamp.append(el('time','mono',fmtTime(row.timestamp,true)),badge);
+  const body=el('div'),context=el('div','log-context');
+  if(row.service)context.append(el('strong','',row.service),el('span','',row.instance));
+  context.append(el('code','mono',app?row.logger:row.method));
+  if(row.archived)context.append(el('span','badge log-archive',uiText('冷归档')));
+  const line=el('p','mono',app?row.message:row.path);
+  if(logState.terms?.length){
+    const text=line.textContent,folded=text.toLowerCase();
+    const matches=logState.terms.map(word=>[folded.indexOf(word.toLowerCase()),word.length])
+      .filter(([i])=>i>=0).sort(([a,b],[c,d])=>a-c||d-b);
+    let offset=0;
+    line.replaceChildren();
+    for(const [i,n] of matches){
+      if(i<offset)continue;
+      line.append(text.slice(offset,i),el('mark','',text.slice(i,i+n)));
+      offset=i+n;
+    }
+    line.append(text.slice(offset));
+  }
+  const ids=el('div','log-context');
+  for(const key of ['traceId','spanId']){
+    const label=key==='traceId'?'Trace ID':'Span ID',id=row[key];
+    if(!id)continue;
+    const copy=el('button','trace-id',label+' '+shortId(id));
+    copy.title=uiText('复制 ')+id;
+    copy.setAttribute('aria-label',uiText('复制 ')+label+' '+id);
+    copy.onclick=()=>copyText(id);ids.append(copy);
+  }
+  body.append(context,line,ids);
+  const actions=el('div','log-actions');
+  item.append(stamp,body,actions);
+  if(app&&row.eventId&&row.service&&row.instance){
+    const button=el('button','btn small log-around',uiText('上下文'));
+    button.setAttribute('aria-haspopup','dialog');
+    button.onclick=()=>showLogContext(row);
+    actions.append(button);
+  }
+  if(row.link==='matched'){
+    const link=el('a','btn small',uiText('查看链路')+' →');
+    link.href=hashFor('trace',{id:row.traceId,span:spanKey({service:row.spanService,instance:row.spanInstance,spanId:row.spanId}),tab:bad?'error':'detail'});
+    link.onclick=e=>{
+      if(!e.metaKey&&!e.ctrlKey&&!e.shiftKey&&!e.altKey)
+        logState.back={id:row.traceId,hash:location.hash,link};
+    };
+    actions.append(link);
+  }else if(row.link==='unlinked'){
+    actions.append(el('span','muted',uiText('无链路')));
+  }else{
+    actions.append(el('span','badge warn',uiText(row.link==='missing'?'未找到节点':'节点不唯一')));
+  }
+  return item;
+}
+async function fetchLogs(starts){
+  logState.controller?.abort();
+  const controller=new AbortController();
+  logState.controller=controller;
+  const rows=$('log-rows'),start=performance.now();
+  $('log-next').disabled=$('log-prev').disabled=true;
+  hideError('log-error');$('log-page').textContent='';
+  $('log-summary').textContent=uiText('正在加载')+'…';
+  rows.setAttribute('aria-busy','true');
+  rows.replaceChildren(...Array.from({length:3},()=>{
+    const bar=el('div','skeleton');bar.style.cssText='height:72px;margin:12px 16px';return bar;
+  }));
+  const query={...logState.filters,cursor:starts.at(-1)||''};
+  try{
+    const data=await api('/api/logs/search',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(query),signal:controller.signal});
+    if(controller.signal.aborted)return;
+    logState.starts=starts;logState.next=data.nextCursor;
+    logState.terms=data.terms||(query.match?query.q.split(/\s+/):query.q?[query.q]:[]);
+    rows.replaceChildren(...data.logs.map(logRow));
+    if(!data.logs.length){
+      const empty=el('div','state');
+      const icon=svg('svg',{width:34,height:34,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','aria-hidden':'true'});
+      icon.append(svg('circle',{cx:10,cy:10,r:7}),svg('path',{d:'M15 15l6 6M7 10h6'}));
+      const reset=el('button','btn small',uiText('清除筛选'));reset.onclick=resetLogs;
+      empty.append(icon,el('strong','',uiText('没有符合条件的日志')),el('p','',uiText('请检查时间范围、日志类型和筛选条件。')),reset);
+      rows.append(empty);
+    }
+    $('log-summary').textContent=(data.terms?(english?'Tokens · ':'分词 · ')+data.terms.join(' + ')+'　':'')+fmtTime(data.fromMs)+' – '+fmtTime(data.toMs)+' · '+Math.round(performance.now()-start)+' ms';
+    $('log-page').textContent=english?'Page '+starts.length+' · '+data.logs.length+' records':'第 '+starts.length+' 页 · 本页 '+data.logs.length+' 条';
+    $('log-prev').disabled=starts.length===1;
+    $('log-next').disabled=!data.hasMore;
+  }catch(e){
+    if(controller.signal.aborted)return;
+    rows.replaceChildren();$('log-summary').textContent='';
+    const reason=e.status===400?(query.match==='zh'?'请检查筛选条件，中文分词最多 8 个词。':'请检查筛选条件和 ID 格式。'):e.status===401||e.status===403?'请重新登录或检查查询权限。':'日志查询失败，请缩短时间范围或重试。';
+    showError('log-error',uiText(reason),()=>fetchLogs(starts));
+  }finally{
+    if(!controller.signal.aborted)rows.removeAttribute('aria-busy');
+  }
+}
+function searchLogs(){
+  const [from,to]=timeRange($('log-range').value,'log-from','log-to');
+  if(!Number.isFinite(from)||!Number.isFinite(to)||from<0||from>to||to-from>86400000){
+    showError('log-error',uiText('请选择不超过 24 小时的有效时间范围。'));return;
+  }
+  const filters={fromMs:String(from),toMs:String(to)};
+  for(const key of ['q','exclude','kind','level','service','instance','traceId','spanId','status','logger','limit']){
+    const input=$('log-'+key);
+    if(!input.disabled&&input.value.trim())filters[key]=input.value.trim();
+  }
+  if(filters.q&&$('log-match').value){
+    if(filters.q.split(/\s+/).length>8){
+      showError('log-error',uiText('请输入最多 8 个词，用空格分隔。'));return;
+    }
+    filters.match=$('log-match').value;
+  }
+  logState.filters=filters;
+  logState.back=null;
+  fetchLogs([null]);
+}
+function resetLogs(){
+  $('log-search').reset();$('log-more').open=false;
+  history.replaceState(null,'','#logs');
+  logControls();searchLogs();
+}
+function openLogs(params){
+  setPage('logs');
+  const back=logState.back;logState.back=null;
+  if(back?.hash===location.hash&&back.link.isConnected){
+    back.link.focus();back.link.scrollIntoView({block:'center'});return;
+  }
+  $('log-search').reset();
+  for(const k of ['traceId','spanId'])$('log-'+k).value=params.get(k)||'';
+  $('log-more').open=!!(params.get('traceId')||params.get('spanId'));
+  if($('log-more').open)$('log-kind').value='all';
+  if(params.has('fromMs')&&params.has('toMs')){
+    $('log-range').value='custom';
+    $('log-from').value=toLocalInput(Number(params.get('fromMs')));
+    $('log-to').value=toLocalInput(Number(params.get('toMs')));
+  }
+  logControls();searchLogs();
+}
+function spanLogFilters(n){
+  const start=Math.floor(n.startMicros/1000);
+  return {traceId:state.detail.traceId,spanId:n.spanId,fromMs:Math.max(0,start-300000),
+    toMs:start+Math.min(86100000,300000+Math.ceil(n.durationMicros/1000))};
+}
+function spanLogsLink(n){
+  const b=el('button','btn small',uiText('查看关联日志'));
+  b.onclick=()=>{
+    $('node-panel').classList.remove('fullscreen');
+    navigate(hashFor('logs',spanLogFilters(n)));
+
+  };
+  return b;
+}
+function bindLogs(){
+  $('log-close').onclick=()=>$('log-window').close();
+  $('log-window').onclose=()=>{
+    logState.context?.abort();
+    $('log-nearby').replaceChildren();
+  };
+  $('log-range').onchange=()=>{
+    if($('log-range').value==='custom'&&!$('log-to').value){
+      const now=Date.now();$('log-to').value=toLocalInput(now);$('log-from').value=toLocalInput(now-3600000);
+    }
+    logControls();
+  };
+  $('log-kind').onchange=()=>{
+    if($('log-kind').value==='application')$('log-status').value='';
+    if($('log-kind').value==='request')$('log-logger').value=$('log-level').value='';
+    logControls();
+  };
+  $('log-level').onchange=$('log-status').oninput=$('log-logger').oninput=logControls;
+  $('log-search').addEventListener('invalid',e=>{if($('log-more').contains(e.target))$('log-more').open=true;},true);
+  $('log-search').onsubmit=e=>{e.preventDefault();history.replaceState(null,'','#logs');searchLogs();};
+  $('log-reset').onclick=resetLogs;
+  $('log-limit').onchange=()=>$('log-search').requestSubmit();
+  $('log-prev').onclick=()=>fetchLogs(logState.starts.slice(0,-1));
+  $('log-next').onclick=()=>fetchLogs([...logState.starts,logState.next]);
+}
+
 function openTrace(id) { navigate(hashFor('trace',{id})); }
 async function loadTraceDetail(id) {
   const request=++state.request;
   hideError('detail-error-state');
+  $('trace-back').textContent=uiText(logState.back?'返回日志':'返回列表');
   $('trace-detail-view').classList.remove('hidden');
   $('trace-list-view').classList.add('hidden');
   setPage('traces');
@@ -1230,7 +1667,7 @@ async function loadTraceDetail(id) {
   }
 }
 function renderTraceSummary() { const d=state.detail;if(!d)return;const box=$('trace-summary');clear(box);const root=d.spans.find(s=>!s.parentId)||d.spans[0]||{};const status=el('span','badge '+(d.error?'error':'ok'),d.error?uiText('错误'):uiText('正常'));const top=el('div','trace-summary-top');top.append(status);const title=el('div');title.append(el('h2','',root.name||d.traceId));const meta=el('div','summary-meta');meta.append(el('span','',uiText('开始时间 ')+fmtTime(d.startMicros/1000,true)));meta.append(el('span','',uiText('全链耗时 ')+fmtDuration(d.durationMicros)));meta.append(el('span','','HTTP '+(root.tags&&root.tags['http.status_code']?root.tags['http.status_code']:uiText('未知'))));meta.append(el('span','',uiText('入口服务 ')+(root.service||d.service||uiText('未知'))));title.append(meta);top.append(title);box.append(top);const idLine=el('div','summary-meta');idLine.append(el('span','mono','traceId '+d.traceId));const copy=el('button','btn small',uiText('复制 ID'));copy.onclick=()=>copyText(d.traceId);idLine.append(copy);box.append(idLine);const stats=el('div','summary-stats');stats.innerHTML='';[[uiText('服务'),d.services.length],['Span',d.spans.length],[uiText('错误'),d.spans.filter(s=>s.error).length]].forEach(([k,v])=>{const s=el('span','',k);const strong=el('strong','',v);s.append(strong);stats.append(s);});box.append(stats); }
-function buildTraceTree() { const d=state.detail;const nodes=d.spans.map(s=>({...s,rawSpan:s,key:spanKey(s),children:[],parent:null,orphan:false,ambiguous:false}));const byKey=new Map(nodes.map(n=>[n.key,n]));const bySpan=new Map();nodes.forEach(n=>{if(!bySpan.has(n.spanId))bySpan.set(n.spanId,[]);bySpan.get(n.spanId).push(n);});const roots=[];nodes.forEach(n=>{if(!n.parentId){roots.push(n);return;}let candidates=bySpan.get(n.parentId)||[];const local=candidates.filter(p=>p.service===n.service&&p.instance===n.instance);if(local.length===1)n.parent=local[0];else if(candidates.length===1)n.parent=candidates[0];else if(candidates.length>1)n.ambiguous=true;else n.orphan=true;if(n.parent)n.parent.children.push(n);else roots.push(n);});nodes.forEach(n=>n.children.sort((a,b)=>a.startMicros-b.startMicros||a.service.localeCompare(b.service)));roots.sort((a,b)=>a.startMicros-b.startMicros||a.service.localeCompare(b.service));const reachable=new Set();function mark(n){if(reachable.has(n.key))return;reachable.add(n.key);n.children.forEach(mark);}roots.forEach(mark);nodes.forEach(n=>{if(!reachable.has(n.key))roots.push(n);});state.nodes=nodes;state.nodeByKey=byKey;state.traceRoots=roots;const preferred=roots.find(n=>!n.parentId)||roots[0]||nodes[0];state.selectedKey=preferred?preferred.key:null;state.collapsed=new Set(); }
+function buildTraceTree() { const d=state.detail;const nodes=d.spans.map(s=>({...s,rawSpan:s,key:spanKey(s),children:[],parent:null,orphan:false,ambiguous:false}));const byKey=new Map(nodes.map(n=>[n.key,n]));const bySpan=new Map();nodes.forEach(n=>{if(!bySpan.has(n.spanId))bySpan.set(n.spanId,[]);bySpan.get(n.spanId).push(n);});const roots=[];nodes.forEach(n=>{n.duplicateId=bySpan.get(n.spanId).length>1;if(!n.parentId){roots.push(n);return;}let candidates=bySpan.get(n.parentId)||[];const local=candidates.filter(p=>p.service===n.service&&p.instance===n.instance);if(local.length===1)n.parent=local[0];else if(candidates.length===1)n.parent=candidates[0];else if(candidates.length>1)n.ambiguous=true;else n.orphan=true;if(n.parent)n.parent.children.push(n);else roots.push(n);});nodes.forEach(n=>n.children.sort((a,b)=>a.startMicros-b.startMicros||a.service.localeCompare(b.service)));roots.sort((a,b)=>a.startMicros-b.startMicros||a.service.localeCompare(b.service));const reachable=new Set();function mark(n){if(reachable.has(n.key))return;reachable.add(n.key);n.children.forEach(mark);}roots.forEach(mark);nodes.forEach(n=>{if(!reachable.has(n.key))roots.push(n);});state.nodes=nodes;state.nodeByKey=byKey;state.traceRoots=roots;const preferred=roots.find(n=>!n.parentId)||roots[0]||nodes[0];state.selectedKey=preferred?preferred.key:null;state.collapsed=new Set(); }
 function flattenNodes(roots = state.traceRoots) { const out=[];const visiting=new Set();function visit(n){if(visiting.has(n.key))return;visiting.add(n.key);out.push(n);n.children.forEach(visit);visiting.delete(n.key);}roots.forEach(visit);return out; }
 function nodeMatches(n) { const q=$('tree-search').value.trim().toLowerCase();const kind=$('tree-kind').value;const onlyError=$('tree-only-error').checked;const text=(n.name+' '+n.service+' '+n.instance+' '+JSON.stringify(n.tags||{})).toLowerCase();return(!q||text.includes(q))&&(!kind||n.kind===kind)&&(!onlyError||n.error); }
 function subtreeMatches(n,seen=new Set()) { if(seen.has(n.key))return false;seen.add(n.key);return nodeMatches(n)||n.children.some(c=>subtreeMatches(c,new Set(seen))); }
@@ -1257,7 +1694,7 @@ function podMetricsAction(span) {
   };
   return button;
 }
-function nodeHeader(n) { const head=el('div','node-head');const title=el('div','node-title');const left=el('div');const h=el('h3','',n.name);left.append(h);const meta=el('div','summary-meta');meta.append(el('span','',n.service+' · '+n.instance));meta.append(el('span','tree-kind',n.kind+' · '+n.component));left.append(meta);title.append(left);const actions=el('div','btn-group');const metrics=el('button','btn small',uiText('查看实例指标'));metrics.onclick=()=>openMetricsForSpan(n);actions.append(metrics);if(state.detail.podMetricsSupported)actions.append(podMetricsAction(n));const full=el('button','btn small icon','⛶');full.title=uiText('全屏');full.setAttribute('aria-label',uiText('全屏节点工作区'));full.onclick=()=>{$('node-panel').classList.toggle('fullscreen');};actions.append(full);title.append(actions);head.append(title);const tabs=el('div','tabs');[['detail',uiText('详情')],['time',uiText('耗时')],['error',uiText('错误')]].forEach(([key,label])=>{const b=el('button','tab'+(state.nodeTab===key?' active':''),label);b.onclick=()=>{state.nodeTab=key;renderNodePanel();};tabs.append(b);});head.append(tabs);return head; }
+function nodeHeader(n) { const head=el('div','node-head');const title=el('div','node-title');const left=el('div');const h=el('h3','',n.name);left.append(h);const meta=el('div','summary-meta');meta.append(el('span','',n.service+' · '+n.instance));meta.append(el('span','tree-kind',n.kind+' · '+n.component));left.append(meta);title.append(left);const actions=el('div','btn-group');const metrics=el('button','btn small',uiText('查看实例指标'));metrics.onclick=()=>openMetricsForSpan(n);if(logEnabled&&!n.duplicateId)actions.append(spanLogsLink(n));actions.append(metrics);if(state.detail.podMetricsSupported)actions.append(podMetricsAction(n));const full=el('button','btn small icon','⛶');full.title=uiText('全屏');full.setAttribute('aria-label',uiText('全屏节点工作区'));full.onclick=()=>{$('node-panel').classList.toggle('fullscreen');};actions.append(full);title.append(actions);head.append(title);const tabs=el('div','tabs');[['detail',uiText('详情')],['time',uiText('耗时')],['error',uiText('错误')]].forEach(([key,label])=>{const b=el('button','tab'+(state.nodeTab===key?' active':''),label);b.onclick=()=>{state.nodeTab=key;renderNodePanel();};tabs.append(b);});head.append(tabs);return head; }
 function renderNodePanel() {
   const panel = $('node-panel');
   clear(panel);
@@ -1268,10 +1705,15 @@ function renderNodePanel() {
   }
   panel.append(nodeHeader(n));
   const content = el('div','node-content');
-  if (n.kind === 'ENTRY' && n.component === 'http-server') {
+  if (logEnabled && n.duplicateId) {
+    content.append(el('p','badge warn',uiText('节点不唯一，无法确定日志归属。')));
+  } else if (n.kind === 'ENTRY' && n.component === 'http-server') {
     const traceId = state.detail.traceId;
     if (state.detail.requestLogsSupported) content.append(spanLogsPanel(traceId,n.spanId,false));
-    if (state.detail.applicationErrorsSupported) content.append(spanLogsPanel(traceId,n.spanId,true));
+    if (!logEnabled && state.detail.applicationErrorsSupported) content.append(spanLogsPanel(traceId,n.spanId,true));
+  }
+  if (logEnabled && !n.duplicateId) {
+    content.append(spanLogsPanel(state.detail.traceId,n.spanId,true,n));
   }
   if (state.nodeTab === 'detail') renderSpanDetail(content,n);
   else if (state.nodeTab === 'time') renderSpanTime(content,n);
@@ -1279,8 +1721,8 @@ function renderNodePanel() {
   panel.append(content);
 }
 
-function spanLogsPanel(traceId, spanId, application) {
-  const label = application ? uiText('应用 ERROR 日志') : uiText('请求日志');
+function spanLogsPanel(traceId, spanId, application, node) {
+  const label = application ? uiText(node?'应用日志':'应用 ERROR 日志') : uiText('请求日志');
   const route = application ? 'application-errors' : 'request-logs';
   const panel = el('section','request-logs');
   const title = el('header');
@@ -1296,9 +1738,10 @@ function spanLogsPanel(traceId, spanId, application) {
     refresh.disabled = true;
     content.replaceChildren(el('p','muted',uiText('正在加载')+(english?' ':'')+label+'…'));
     try {
-      const data = await api('/api/traces/'+escapeQuery(traceId)+'/spans/'+escapeQuery(spanId)+'/'+route);
+      const data = node ? await api('/api/logs/search',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({...spanLogFilters(node),kind:'application'})}) : await api('/api/traces/'+escapeQuery(traceId)+'/spans/'+escapeQuery(spanId)+'/'+route);
       if (!panel.isConnected) return;
-      const rows = application ? data.applicationErrors : data.requestLogs;
+      const rows = node ? data.logs : application ? data.applicationErrors : data.requestLogs;
       if (rows.length === 0) {
         content.replaceChildren(el('p','muted',uiText('暂无与当前 Span 关联的')+label+(english?'.':'。')));
         return;
@@ -1308,7 +1751,7 @@ function spanLogsPanel(traceId, spanId, application) {
         const meta = el('div');
         meta.append(el('time','muted',fmtTime(row.timestamp,application)));
         if (application) {
-          meta.append(el('span','badge error',row.level));
+          meta.append(logBadge(row.level));
           item.append(meta,el('code','mono',row.logger),el('p','application-log-message',row.message));
         } else {
           meta.append(el('span','badge '+(row.status>=400?'error':'ok'),'HTTP '+row.status));
@@ -1319,7 +1762,7 @@ function spanLogsPanel(traceId, spanId, application) {
       const list = el('ul','request-log-list');
       list.replaceChildren(...items);
       content.replaceChildren(el('p','muted request-log-ids','Span ID '+spanId),list);
-      if (data.truncated) content.append(el('p','muted',uiText('显示最新 50 条日志。')));
+      if (data.truncated||data.hasMore) content.append(el('p','muted',uiText('显示最新 50 条日志。')));
     } catch {
       if (panel.isConnected) content.replaceChildren(el('p','muted',(english?label+' failed to load.':label+uiText('加载失败。'))));
     } finally {
@@ -2422,6 +2865,10 @@ async function loadRegistryPage(p,selected='') {
 let routeVersion=0;
 async function route() {
   const version=++routeVersion,{page,params}=parseHash();
+  logState.controller?.abort();
+  if($('log-window').open)$('log-window').close();
+  if(page==='logs'&&logEnabled){openLogs(params);return;}
+  if(page!=='trace'||params.get('id')!==logState.back?.id)logState.back=null;
   for(const p of [directory,picker,infra]) { clearTimeout(p.timer);p.request?.abort(); }
   if(page!=='alerts'){pendingWatch=null;pendingDevice=null;}
   $('metric-filters').inert=page==='metrics';
@@ -2481,7 +2928,7 @@ function bindEvents() { document.querySelectorAll('[data-nav]').forEach(b=>b.onc
  $('trace-reload').onclick=()=>{state.cursor=null;state.cursorHistory=[];loadTraceList();};
  $('trace-next').onclick=()=>{if(!state.hasMore)return;const params=Object.fromEntries(parseHash().params);state.cursorHistory.push(state.cursor);params.cursor=state.nextCursor;navigate(hashFor('traces',params));};
  $('trace-prev').onclick=()=>{if(!state.cursorHistory.length)return;const params=Object.fromEntries(parseHash().params);params.cursor=state.cursorHistory.pop();navigate(hashFor('traces',params));};
- $('trace-back').onclick=()=>{const params=state.activeTraceParams||currentTraceParams();if(state.cursor)params.cursor=state.cursor;navigate(hashFor('traces',params));};$('trace-copy-link').onclick=()=>copyText(location.href);
+ $('trace-back').onclick=()=>{if(logState.back){navigate(logState.back.hash);return;}const params=state.activeTraceParams||currentTraceParams();if(state.cursor)params.cursor=state.cursor;navigate(hashFor('traces',params));};$('trace-copy-link').onclick=()=>copyText(location.href);
  $('call-tree-tab').onclick=()=>{state.detailMode='tree';$('call-tree-tab').classList.add('active');$('call-map-tab').classList.remove('active');$('call-tree-view').classList.remove('hidden');$('call-map-view').classList.add('hidden');};
  $('call-map-tab').onclick=()=>{state.detailMode='map';$('call-map-tab').classList.add('active');$('call-tree-tab').classList.remove('active');$('call-map-view').classList.remove('hidden');$('call-tree-view').classList.add('hidden');renderCallMap();};
  ['tree-search','tree-kind','tree-only-error'].forEach(id=>$(id).oninput=renderCallTree);
@@ -3147,13 +3594,101 @@ function renderWriteHealth(st) {
     'Peaks since startup. Batch wait includes the flush interval. Alert operations include evaluation and administration.':
     '峰值从本次启动开始统计。遥测排队时间包含合批等待。告警操作包括规则评估和管理操作。'));
 }
-let systemRequest=0;
+let systemRequest=0, tierTimer;
+function renderTiers(st){
+  const panel=$('sys-tiers'), t=st.logTiering, en=english;
+  panel.classList.toggle('hidden',!t || st.backend!=='embedded');
+  if(panel.classList.contains('hidden'))return;
+  clear(panel);
+  const auto=t.mode==='auto', mounted=t.mode==='readOnly', meta=st.logStorage;
+  const cold=meta?.archive||st.emptyLogRanges.archive, compression=meta?.compression;
+  const hotRows=st.counts.applicationLogs, count=n=>n.toLocaleString(language);
+  const rows=n=>count(n)+(en?' rows':' 条'), hours=n=>count(n)+(en?' h':' 小时');
+  const head=el('div','card-head'),title=el('h2','',en?'Application log storage':'应用日志存储');
+  title.id='tier-title';
+  const mode=auto?(en?'Automatic tiering':'自动分层'):mounted?(en?'Read-only archive':'只读归档'):(en?'Hot only':'仅热库');
+  head.append(title,el('span','tier-mode',mode));
+  const layout=el('div','tier-layout'),left=el('div','tier-pane'),right=el('div','tier-pane');
+  const line=(parent,k,v)=>{const n=el('div','tier-line');n.append(el('span','muted',k),el('b','',v));parent.append(n)};
+  const capacity=el('div','tier-capacity'),bar=el('div','tier-track');
+  bar.setAttribute('aria-hidden','true');
+  function column(label,cls,n,size){
+    const col=el('div'),name=el('span');
+    name.append(el('i',cls),label);
+    col.append(name,el('strong','',size),el('small','',rows(n)));
+    capacity.append(col);
+    if(n){const mark=el('i',cls);mark.style.flex=String(n);bar.append(mark)}
+  }
+  column(en?'Hot · DuckDB':'热库 · DuckDB','tier-hot',hotRows,hotRows&&!meta?.hotBlockBytes?'—':fmtBytes(meta?.hotBlockBytes));
+  column(en?'Cold · Parquet':'冷库 · Parquet','tier-cold',cold.rows,fmtBytes(cold.bytes));
+  left.append(capacity,bar);
+  line(left,en?'Hourly partitions':'小时分区',count(cold.partitions));
+  const ratio=compression?.rawBytes>0&&compression?.compressedBytes>0;
+  line(left,en?'Compression savings':'压缩节省空间',ratio?
+    ((1-compression.compressedBytes/compression.rawBytes)*100).toFixed(1)+'% · '+(compression.rawBytes/compression.compressedBytes).toFixed(2)+'×':'—');
+  left.append(el('div','muted',en?'Bar shows stored rows, including any overlap. Hot size estimates persisted data blocks.':'横条按两端存储行数计算，可能重叠。热库按已落盘数据块估算。'));
+  if(ratio)left.append(el('div','muted',en?'Based on column chunks in '+compression.sampleFiles+' recent Parquet files.':'按最近 '+compression.sampleFiles+' 个 Parquet 文件的列块计算压缩率。'));
+  if(!meta)left.append(el('div','warn',en?'Storage estimates unavailable. Refresh to retry.':'容量估算暂不可用，请刷新重试。'));
+  const stage=el('div','tier-stage');stage.id='tier-stage';stage.setAttribute('role','status');
+  right.append(stage);
+  line(right,en?'Hot window':'热库保留',auto?hours(t.hotHours):(en?'General policy':'跟随通用策略'));
+  line(right,en?'Total retention':'总保留期',auto?(t.retentionHours?hours(t.retentionHours):(en?'Unlimited':'长期保留')):mounted?(en?'Externally managed':'冷库由外部管理'):'—');
+  line(right,en?'Reserved trace readers':'链路预留读连接',st.traceReservedReaders);
+  const summary=st.emptyLogRanges.summary;
+  line(right,en?'Index updates':'增量索引',summary.paused?(en?'Paused · scan fallback':'已暂停 · 回退扫描'):
+    summary.hours?count(summary.incrementalRows||0)+(en?' rows':' 行'):'—');
+  line(right,en?'Chinese index':'中文倒排索引',summary.hanTerms&&summary.throughMs>=0?
+    count(summary.hanTerms)+(en?' terms · ':' 个词项 · ')+fmtBytes(summary.postingBytes):(en?'No coverage':'暂无覆盖'));
+  if(t.mode!=='off')line(right,en?'Check interval':'检查周期',t.intervalSeconds+' s');
+  layout.append(left,right);panel.append(head,layout);
+  $('purge-note').textContent=auto?(en?'Manual purge excludes managed application logs':'手动清理不含自动分层的应用日志'):uiText('手动清理需确认');
+  renderTierStage(t);
+}
+function renderTierStage(t){
+  const stage=$('tier-stage');if(!stage)return;
+  const en=english,auto=t.mode==='auto',failed=!t.running&&t.finishedMs&&!t.lastOk;
+  const status=t.mode==='off'?(en?'Archive disabled':'未启用归档'):failed?(en?'Last check failed':'上次检查失败'):
+    t.paused?(en?'Yielding to queries':'正在为查询让出资源'):t.running?(t.totalSlices?(en?'Archiving':'正在归档'):(en?'Checking partitions':'正在检查分区')):
+    !t.finishedMs?(en?'Awaiting first check':'等待首次检查'):auto?(en?'Idle':'等待下一轮归档'):(en?'Manifest checked':'清单检查通过');
+  const line=el('div','tier-line');
+  line.append(el('strong',failed?'fail':t.paused?'warn':'',status));
+  if(t.running&&t.totalSlices){
+    line.append(el('span','mono',t.completedSlices+' / '+t.totalSlices));
+    const progress=el('progress');progress.max=t.totalSlices;progress.value=t.completedSlices;
+    progress.setAttribute('aria-label',en?'Slices written for the current hour':'当前小时已写入分片');
+    stage.replaceChildren(line,progress,el('span','muted',fmtTime(t.activeHour*3600000)));
+  }else{
+    if(t.finishedMs)line.append(el('span','muted',fmtTime(t.finishedMs)));
+    stage.replaceChildren(line);
+  }
+  if(auto)stage.append(el('div','muted',en?'Since startup · '+t.movedRows.toLocaleString(language)+' moved · '+t.yieldCount+' yields':
+    '启动后已迁移 '+t.movedRows.toLocaleString(language)+' 条 · 让行 '+t.yieldCount+' 次'));
+  if(t.failures)stage.append(el('div','warn',(en?'Failed checks since startup · ':'启动后检查失败 ')+t.failures+(en?'':' 次')));
+}
+function pollTiers(request,st){
+  if(!st.logTiering||st.logTiering.mode==='off'||!$('tier-stage'))return;
+  const current=()=>request===systemRequest&&!$('system-page').classList.contains('hidden');
+  tierTimer=setTimeout(async()=>{
+    if(!current())return;
+    if(document.hidden){pollTiers(request,st);return}
+    try{
+      const fresh=await api('/api/system/status?light=true');
+      if(!current())return;
+      if(fresh.logTiering.refreshes!==st.logTiering.refreshes||fresh.logTiering.expiredRows!==st.logTiering.expiredRows){await loadSystem();return}
+      renderTierStage(fresh.logTiering);
+      pollTiers(request,fresh);
+    }catch(e){if(current())showError('sys-error-state',uiText('系统状态加载失败：')+e.message,loadSystem)}
+  },st.logTiering.mode==='auto'?1000:10000);
+}
 async function loadSystem() {
+  clearTimeout(tierTimer);
   const request=++systemRequest;
   hideError('sys-error-state');
   try {
-    const [st, ev]=await Promise.all([api('/api/system/status'), api('/api/events?limit=100')]);
+    const [st, ev]=await Promise.all([api('/api/system/status?storage=true'), api('/api/events?limit=100')]);
     if(request!==systemRequest)return;
+    renderTiers(st);
+    pollTiers(request,st);
     renderWriteHealth(st);
     const cards=$('sys-cards'); clear(cards);
     cards.append(
@@ -3370,7 +3905,7 @@ function bindCommercialEvents() {
   setInterval(()=>{const page=parseHash().page;if($('ov-auto').checked&&page==='overview'&&!document.querySelector('#sql-groups .sql-detail:not(.hidden)'))loadOverview();if(page!=='alerts')loadAlerts(true);else if(!alertPages.before)loadAlerts();},15000);
 }
 
-async function init() { bindEvents();bindCommercialEvents();loadAlerts(true);route(); }
+async function init() { bindEvents();if(logEnabled)bindLogs();bindCommercialEvents();loadAlerts(true);route(); }
 init();
 </script>
 </body>

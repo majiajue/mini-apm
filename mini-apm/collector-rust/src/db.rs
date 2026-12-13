@@ -152,6 +152,16 @@ impl Backend {
         }
     }
 
+    pub fn wal_bytes(&self) -> Option<u64> {
+        let mut wal = self.path()?.as_os_str().to_owned();
+        wal.push(".wal");
+        match fs::metadata(wal) {
+            Ok(meta) => Some(meta.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(0),
+            Err(_) => None,
+        }
+    }
+
     fn open(&self) -> Result<Connection> {
         match self {
             Self::Embedded {
@@ -232,6 +242,12 @@ impl Session {
                     .context("writer is not connected")?
                     .try_clone()?,
             );
+            // Up to 101 distinct trace IDs in a log page including lookahead.
+            reader
+                .connection
+                .as_ref()
+                .unwrap()
+                .execute_batch("SET dynamic_or_filter_threshold=128")?;
             reader.opened.fetch_add(1, Ordering::Relaxed);
         }
         reader.connect()?;

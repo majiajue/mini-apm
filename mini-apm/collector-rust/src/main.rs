@@ -10,6 +10,12 @@ mod host_process;
 mod host_sources;
 mod ingest;
 mod kafka;
+mod log_archive;
+mod log_hints;
+mod log_keys;
+mod log_search;
+mod log_terms;
+mod log_tiering;
 mod otlp;
 mod otlp_metrics;
 mod pools;
@@ -108,6 +114,10 @@ impl AdmissionGate {
     }
 
     async fn acquire(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        self.acquire_for(Duration::from_millis(100)).await
+    }
+
+    async fn acquire_for(&self, max_wait: Duration) -> Result<OwnedSemaphorePermit, ApiError> {
         if let Ok(permit) = self.active.clone().try_acquire_owned() {
             return Ok(permit);
         }
@@ -117,13 +127,10 @@ impl AdmissionGate {
         };
         let _waiting = self.waiting.try_acquire().map_err(|_| busy())?;
         self.waited.fetch_add(1, Ordering::Relaxed);
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            self.active.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| busy())?
-        .map_err(|_| busy())
+        tokio::time::timeout(max_wait, self.active.clone().acquire_owned())
+            .await
+            .map_err(|_| busy())?
+            .map_err(|_| busy())
     }
 
     fn status(&self) -> Value {
@@ -155,6 +162,10 @@ struct Collector {
     read_connections: Arc<AtomicU64>,
     decode: AdmissionGate,
     reads: AdmissionGate,
+    trace_reads: AdmissionGate,
+    bulk_slots: Option<Arc<Semaphore>>,
+    log_searches: AdmissionGate,
+    tiering: log_tiering::Tiering,
     trace_queue: Arc<read_queue::Pending>,
     metric_queue: Arc<read_queue::Pending>,
     large_responses: read_queue::LargeResponses,
@@ -172,7 +183,15 @@ impl Collector {
         queue_bytes: usize,
         queue_items: usize,
     ) -> Result<Self> {
-        let (writer, reader) = Writer::start(backend.clone(), queue_bytes, queue_items)?;
+        let (tiering, archive) = log_tiering::Tiering::open(&tenant, backend.remote())?;
+        let (writer, reader) = Writer::start(
+            backend.clone(),
+            queue_bytes,
+            queue_items,
+            archive,
+            tiering.managed(),
+        )?;
+        tiering.attach(&reader)?;
         let read_connections = reader.opened.clone();
         let connections = if backend.remote() {
             1
@@ -197,6 +216,20 @@ impl Collector {
             read_connections,
             decode: AdmissionGate::new(workers, workers),
             reads: AdmissionGate::new(workers, (4 * workers).min(64)),
+            trace_reads: AdmissionGate::new(workers, (4 * workers).min(64)),
+            // Keep one physical reader available to traces. Traces can borrow the
+            // whole pool while idle. Single-reader and remote stores stay shared.
+            bulk_slots: (connections > 1).then(|| Arc::new(Semaphore::new(connections - 1))),
+            // Keep bulk log scans out of the shared admission queue. Never
+            // allocate more database readers to absorb a search burst.
+            tiering,
+            log_searches: AdmissionGate::new(
+                connections
+                    .saturating_sub(1)
+                    .max(1)
+                    .min(workers.div_ceil(2)),
+                32,
+            ),
             trace_queue: Arc::default(),
             metric_queue: Arc::default(),
             large_responses: read_queue::LargeResponses::new(),
@@ -210,21 +243,52 @@ impl Collector {
         &self,
         query: impl FnOnce(Db<'_>) -> Result<Option<Value>> + Send + 'static,
     ) -> Api {
+        self.read_class(false, query).await
+    }
+
+    async fn read_class(
+        &self,
+        trace: bool,
+        query: impl FnOnce(Db<'_>) -> Result<Option<Value>> + Send + 'static,
+    ) -> Api {
         let queued = Instant::now();
-        let permit = self.reads.acquire().await?;
-        self.read_admitted(queued, Arc::new(permit), move |db| {
-            Ok(query(db)?.map(|value| Json(value).into_response()))
-        })
-        .await?
-        .ok_or(ApiError::Missing)
+        let permit = self.gate(trace).acquire().await?;
+        let result = self
+            .read_admitted(trace, queued, Arc::new(permit), move |db| {
+                Ok(query(db)?.map(|value| Json(value).into_response()))
+            })
+            .await;
+        if trace {
+            self.tiering.trace_finished(queued.elapsed());
+        }
+        result?.ok_or(ApiError::Missing)
+    }
+
+    fn gate(&self, trace: bool) -> &AdmissionGate {
+        if trace && self.bulk_slots.is_some() {
+            &self.trace_reads
+        } else {
+            &self.reads
+        }
     }
 
     async fn read_admitted<T: Send + 'static>(
         &self,
+        trace: bool,
         queued: Instant,
         permit: Arc<OwnedSemaphorePermit>,
         query: impl FnOnce(Db<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T, ApiError> {
+        let bulk = match (&self.bulk_slots, trace) {
+            (Some(slots), false) => Some(
+                slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ApiError::Busy)?,
+            ),
+            _ => None,
+        };
         let timing = self.writer.stats.timing.clone();
         let session = self
             .reader_rx
@@ -238,7 +302,7 @@ impl Collector {
             idle: self.reader_tx.clone(),
         };
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _held = (permit, bulk);
             timing.query_wait.record(queued.elapsed());
             timing
                 .query_run
@@ -287,6 +351,12 @@ fn load(counter: &AtomicU64) -> u64 {
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
+    if matches!(
+        env::args().nth(1).as_deref(),
+        Some("archive-logs" | "search-archive")
+    ) {
+        return log_archive::run(&env::args().skip(1).collect::<Vec<_>>());
+    }
     let port = env::args()
         .nth(1)
         .unwrap_or_else(|| "7072".into())
@@ -385,14 +455,20 @@ async fn main() -> Result<()> {
             Duration::from_secs(30),
             |app| async move { app.writer.alert(alerts::evaluate).await },
         ));
+        if let Some(period) = app.tiering.period() {
+            jobs.push(schedule(&app, period, period, |app| async move {
+                tokio::task::spawn_blocking(move || app.tiering.tick(&app)).await?
+            }));
+        }
         if retention > 0 {
             jobs.push(schedule(
                 &app,
                 Duration::from_secs(60),
                 Duration::from_secs(3600),
                 move |app| async move {
+                    let managed = app.tiering.managed();
                     app.writer
-                        .action(move |db| purge(db, retention as i64))
+                        .action(move |db| purge(db, retention as i64, managed))
                         .await
                 },
             ));
@@ -404,18 +480,20 @@ async fn main() -> Result<()> {
         audit,
         collectors,
     });
-    let routes = Router::new()
-        .route(
-            "/",
-            get(|| async {
-                Html(include_str!(
-                    "../../collector/src/main/resources/www/index.html"
-                ))
-            }),
+    static UI: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        include_str!("../../collector/src/main/resources/www/index.html").replacen(
+            "<html ",
+            "<html data-log-search ",
+            1,
         )
+    });
+    let routes = Router::new()
+        .route("/", get(|| async { Html(UI.as_str()) }))
         .route("/auth/login", post(|| async { StatusCode::NOT_FOUND }))
         .route("/auth/logout", post(|| async { StatusCode::NOT_FOUND }))
         .route("/v1/{kind}", post(intake))
+        .route("/api/logs/search", post(search_logs))
+        .route("/api/logs/context", post(search_logs))
         .route("/api/traces", get(trace_list))
         .route("/api/traces/{id}", get(trace))
         .route(
@@ -587,10 +665,12 @@ async fn receive(app: &App, kind: Kind, request: Request) -> Api {
         } else {
             body.len()
         };
-        let node = if let Kind::ApplicationErrors = kind {
-            redaction::application_batch(&node)
+        let (node, size) = if matches!(kind, Kind::ApplicationErrors | Kind::ApplicationLogs) {
+            let clean = redaction::application_batch(&node);
+            let size = ingest::normalized_size(body.len(), [&clean]).map_err(storage)?;
+            (clean, size)
         } else {
-            node
+            (node, size)
         };
         Ok((vec![(kind, node)], size))
     })
@@ -655,6 +735,48 @@ fn decode_body(
     }
     Ok(body)
 }
+async fn search_logs(Extension(app): Extension<App>, request: Request) -> Api {
+    let context = request.uri().path() == "/api/logs/context";
+    let bytes = to_bytes(request.into_body(), 16384)
+        .await
+        .map_err(|_| ApiError::Limit)?;
+    let search = if context {
+        log_search::Lookup::context(&bytes)
+    } else {
+        log_search::filters(&bytes)
+            .and_then(log_search::Search::parse)
+            .map(Box::new)
+            .map(log_search::Lookup::Page)
+    }
+    .map_err(bad)?;
+    // The blocking reader can outlive the request. Synchronize cancellation
+    // with returning its connection so a later query can never be interrupted.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let permit = app.log_searches.acquire_for(Duration::from_secs(6)).await?;
+    let running = Arc::new(std::sync::Mutex::new(None));
+    let active = running.clone();
+    let stats = app.writer.stats.clone();
+    let read = app.read(move |db| {
+        let _permit = permit;
+        {
+            let mut slot = active.lock().unwrap();
+            ensure!(Instant::now() < deadline, "log query expired");
+            *slot = Some(db.conn.interrupt_handle());
+        }
+        let result = search.run(db, &stats.empty_logs);
+        active.lock().unwrap().take();
+        result.map(Some)
+    });
+    match tokio::time::timeout_at(deadline.into(), read).await {
+        Ok(result) => result,
+        Err(_) => {
+            if let Some(handle) = running.lock().unwrap().take() {
+                handle.interrupt();
+            }
+            Err(ApiError::Busy)
+        }
+    }
+}
 async fn trace_list(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     let filter = queries::trace_filter(&q).map_err(bad)?;
     app.trace_queue
@@ -667,7 +789,8 @@ async fn trace_list(Extension(app): Extension<App>, Query(q): Query<queries::Que
         .await
 }
 async fn trace(Extension(app): Extension<App>, ParamPath(id): ParamPath<String>) -> Api {
-    app.read(move |db| queries::trace(db, &id)).await
+    app.read_class(true, move |db| queries::trace(db, &id))
+        .await
 }
 async fn span_pod(
     Extension(app): Extension<App>,
@@ -683,8 +806,10 @@ async fn span_pod(
     let instance = queries::option(&q, "instance")
         .ok_or_else(|| ApiError::Bad("instance required".into()))?
         .to_owned();
-    app.read(move |db| queries::span_pod(db, &id, &span, &service, &instance))
-        .await
+    app.read_class(true, move |db| {
+        queries::span_pod(db, &id, &span, &service, &instance)
+    })
+    .await
 }
 async fn request_logs(
     Extension(app): Extension<App>,
@@ -693,8 +818,10 @@ async fn request_logs(
     if !ingest::hex_id(&id, 32) || !ingest::hex_id(&span_id, 16) {
         return Err(ApiError::Bad("invalid trace or span ID".into()));
     }
-    app.read(move |db| queries::request_logs(db, &id, &span_id).map(Some))
-        .await
+    app.read_class(true, move |db| {
+        queries::request_logs(db, &id, &span_id).map(Some)
+    })
+    .await
 }
 async fn application_errors(
     Extension(app): Extension<App>,
@@ -703,8 +830,10 @@ async fn application_errors(
     if !ingest::hex_id(&id, 32) || !ingest::hex_id(&span_id, 16) {
         return Err(ApiError::Bad("invalid trace or span ID".into()));
     }
-    app.read(move |db| queries::application_errors(db, &id, &span_id).map(Some))
-        .await
+    app.read_class(true, move |db| {
+        queries::application_errors(db, &id, &span_id).map(Some)
+    })
+    .await
 }
 async fn pool_waits(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     let waits = pools::Waits::parse(&q).map_err(bad)?;
@@ -949,7 +1078,7 @@ async fn acknowledge(Extension(app): Extension<App>, ParamPath(id): ParamPath<St
 async fn evaluate(Extension(app): Extension<App>) -> Api {
     Ok(Json(app.writer.alert(alerts::evaluate).await.map_err(storage)?).into_response())
 }
-fn purge(db: Db<'_>, hours: i64) -> Result<Value> {
+fn purge(db: Db<'_>, hours: i64, managed: bool) -> Result<Value> {
     let cutoff = now() - hours * 3_600_000;
     let mut deleted = 0;
     for (table, column, multiplier) in [
@@ -960,22 +1089,27 @@ fn purge(db: Db<'_>, hours: i64) -> Result<Value> {
         ("events", "timestamp_ms", 1),
         ("request_logs", "timestamp_ms", 1),
         ("application_errors", "timestamp_ms", 1),
+        ("application_logs", "timestamp_ms", 1),
     ] {
+        if managed && table == "application_logs" {
+            continue;
+        }
         deleted += db.update(
             &format!("DELETE FROM {table} WHERE {column}<?"),
             &[int(cutoff * multiplier)],
         )?;
     }
-    Ok(json!({"deleted":deleted,"olderThanHours":hours}))
+    Ok(json!({"deleted":deleted,"olderThanHours":hours,"applicationLogsManaged":managed}))
 }
 async fn purge_route(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     let hours = queries::number(&q, "olderThanHours")
         .map_err(bad)?
         .unwrap_or(168)
         .clamp(1, 8760);
+    let managed = app.tiering.managed();
     Ok(Json(
         app.writer
-            .action(move |db| purge(db, hours))
+            .action(move |db| purge(db, hours, managed))
             .await
             .map_err(storage)?,
     )
@@ -986,9 +1120,18 @@ async fn status(Extension(app): Extension<App>, Query(q): Query<queries::Query>)
         Some("true") => Ok(Json(runtime_status(&app, true)).into_response()),
         None | Some("false") => {
             let state = app.clone();
+            let storage = queries::option(&q, "storage") == Some("true");
             app.read(move |db| {
                 let mut data = runtime_status(&state, false);
                 data["counts"] = queries::counts(db)?;
+                if storage && !db.remote {
+                    data["logStorage"] = state
+                        .writer
+                        .stats
+                        .empty_logs
+                        .storage(db)
+                        .unwrap_or(Value::Null);
+                }
                 Ok(Some(data))
             })
             .await
@@ -1003,9 +1146,11 @@ fn runtime_status(state: &Collector, light: bool) -> Value {
     let intake = &state.intake;
     let path = state.backend.path();
     let mut data = json!({
+        "logTiering":state.tiering.status(),
+        "traceAdmission":state.gate(true).status(),"traceReservedReaders":usize::from(state.bulk_slots.is_some()),
         "engine":"DuckDB","collector":"rust","tenant":state.tenant.as_ref(),"backend":if state.backend.remote() {"quack"} else {"embedded"},
         "file":path.and_then(|p|p.file_name()).map(|p|p.to_string_lossy()).unwrap_or("remote".into()),
-        "decode":state.decode.status(),"queryAdmission":state.reads.status(),"queueDepth":load(&stats.depth),"totalWrites":load(&stats.writes),
+        "decode":state.decode.status(),"queryAdmission":state.reads.status(),"logSearchAdmission":state.log_searches.status(),"emptyLogRanges":stats.empty_logs.status(),"queueDepth":load(&stats.depth),"totalWrites":load(&stats.writes),
         "alertExecution":state.writer.alert_status(),"telemetryBatches":load(&stats.telemetry_batches),
         "traceAppendBatches":load(&stats.trace_appends),"traceFallbackBatches":load(&stats.trace_fallbacks),
         "telemetryTiming":{"lastWaitUs":load(&stats.last_batch_wait_us),"maxWaitUs":load(&stats.max_batch_wait_us),
@@ -1027,9 +1172,7 @@ fn runtime_status(state: &Collector, light: bool) -> Value {
             return data;
         }
         data["fileSizeBytes"] = json!(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
-        let mut wal = path.as_os_str().to_os_string();
-        wal.push(".wal");
-        data["walSizeBytes"] = json!(std::fs::metadata(wal).map(|m| m.len()).unwrap_or(0));
+        data["walSizeBytes"] = json!(state.backend.wal_bytes().unwrap_or(0));
     } else {
         if !light {
             data["fileSizeBytes"] = Value::Null;

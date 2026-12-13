@@ -1,10 +1,10 @@
 # mini-apm · 自托管 APM 与分布式链路追踪
 
-**简体中文** · [English](README.md) · [本地演示](#本地演示) · [OpenTelemetry 接入](docs/production-ingest.md#otlphttp-接入) · [并发压测](#duckdb-并发查询实测)
+**简体中文** · [English](README.md) · [本地演示](#本地演示) · [OpenTelemetry 接入](docs/production-ingest.md#otlphttp-接入) · [日志中心](#应用日志检索) · [并发压测](#duckdb-并发查询实测)
 
 mini-apm 是面向 **Java、Node.js 和 Python** 的开源应用性能监控工具。一次请求经过多个服务时，可以在同一条时间轴上看清 HTTP 和 SQL 各耗时多久。数据默认写入收集端内嵌的 **DuckDB**，本地演示无需单独部署数据库。
 
-Rust 收集端支持通过 OTLP/HTTP 接收 OpenTelemetry 链路、关联日志和指标。
+Rust 收集端支持通过 OTLP/HTTP 接收 OpenTelemetry 链路、应用日志和指标。
 
 ![Node.js 调用 Spring Boot 订单和库存服务，时间轴展示 3 个服务、8 个 Span 的 HTTP 和 JDBC 耗时](docs/images/distributed-trace-zh.png)
 
@@ -44,9 +44,15 @@ curl http://127.0.0.1:8084/api/py    # Python → 订单 → 库存
 | --- | --- | --- |
 | 本地运行示例 | [Java Collector · 7070](mini-apm/README.md#快速开始) | 调用链、异常堆栈、JVM 指标、进程 |
 | 在团队环境试用 | [Rust Collector · HTTPS 7072](docs/production-ingest.md#rust-collector-试点) | 租户隔离、访问审计、慢 SQL、基础设施与告警 |
-| 已有 OpenTelemetry SDK | [Rust Collector · 可选 HTTPS 4318](docs/production-ingest.md#otlphttp-接入) | OTLP/HTTP 链路、关联日志、指标，支持 Protobuf、JSON 和 gzip |
+| 已有 OpenTelemetry SDK | [Rust Collector · 可选 HTTPS 4318](docs/production-ingest.md#otlphttp-接入) | OTLP/HTTP 链路、应用日志、指标，支持 Protobuf、JSON 和 gzip |
 
-要在 7072 的链路详情中同时看到请求日志和应用 ERROR，先接入 [Tomcat 访问日志](docs/production-ingest.md#将-tomcat-请求日志接入-7072)和[应用错误日志](docs/production-ingest.md#将应用-error-日志接入-7072)。收集端按 Trace ID 和 Span ID 关联。OTLP 日志同样需要关联标识和时间戳。
+## 应用日志检索
+
+在 Rust 收集端打开 `/#logs`，按服务、实例、级别和正文检索 **TRACE 到 FATAL** 的应用日志。启动和后台任务日志也能查到。中文搜索支持分词、增量双字倒排、全部词或任一词匹配、排除短语。
+
+- **采集**。通过 OTLP/HTTP 或 [文件采集脚本](docs/production-ingest.md#从应用日志文件接入) 接入 Logstash JSON Lines。普通文本和多行堆栈使用 `--format text`，也可接入 [Tomcat 访问日志](docs/production-ingest.md#将-tomcat-请求日志接入-7072)。
+- **排查**。在「上下文」查看同一实例的相邻消息。带 Trace ID 和 Span ID 的日志可跳到对应调用节点，核对请求日志与异常堆栈。也能从链路反查日志。
+- **存储**。内嵌版可联查 DuckDB 热数据和按小时归档的 Parquet 文件，在线刷新分区，按需开启[自动分层和保留周期](docs/production-ingest.md#自动冷热分层与保留周期)。在「系统与存储」查看冷热容量、压缩率采样和归档进度。
 
 ## 从故障找到对应的指标
 
@@ -60,6 +66,23 @@ curl http://127.0.0.1:8084/api/py    # Python → 订单 → 库存
 | 告警应该通知谁，维护窗口怎么处理？ | [分流与静默](mini-apm/deploy/infra/README.md#alert-routing-and-silences) · [值班排班](mini-apm/deploy/infra/README.md#on-call-rotations) · [未确认告警升级](mini-apm/deploy/infra/README.md#escalation-for-unacknowledged-alerts) |
 
 ## DuckDB 并发查询实测
+
+### 千万条应用日志持续写入与自动归档
+
+本机 Rust 收集端预置 **1000 万条日志和 100 万条链路**。32 个 HTTPS 客户端滚动查询最近 10 小时，另一路查询链路详情。日志和 Span 各每秒写入 10 批，每批 32 条。持续 10 分钟，期间将三个小时分区移入 Parquet。
+
+| 指标 | 全程 | 归档期间 |
+| --- | ---: | ---: |
+| 日志批写 P95 / P99 | 30.62 / 593.53 ms | 65.73 / 115.17 ms |
+| Span 批写 P95 / P99 | 31.73 / 594.23 ms | 80.85 / 115.09 ms |
+| 链路详情 P95 | 3.38 ms | 38.04 ms |
+| 日志检索 P95 | 58.21 ms | 175.66 ms |
+
+日志检索 **862.66 次/秒**，收集端 RSS 采样峰值 **457.39 MiB**。517,635 次搜索全部成功。写入队列峰值为 6，结束时排空，无拒绝或回滚。冷热合并后逐小时行数及聚合哈希与原始数据一致。
+
+三次归档合计约 8 秒，每路 80 批。写入延迟从计划发送时刻算到收到回执。归档期间日志检索变慢，全程最慢一次写入提交耗时 3.11 秒。本机合成数据仅供回归对比，实际容量取决于负载和磁盘。[复现混合压测](docs/production-ingest.md#固定速率滚动窗口) · [多轮对照](docs/progress.md#466-批量写入长尾与归档提交停顿)
+
+### 链路列表与指标
 
 在本机 Rust Collector 中装载 **15 万条链路、120 万个 Span 和 207,360 个指标点**。32 个客户端在持续写入事件时查询不同时间窗。两轮均未合并相同请求。
 

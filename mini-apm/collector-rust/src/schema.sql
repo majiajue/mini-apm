@@ -33,3 +33,8 @@ CREATE TABLE IF NOT EXISTS alert_silences (
     reason VARCHAR NOT NULL, starts_ms BIGINT NOT NULL, ends_ms BIGINT NOT NULL,
     created_ms BIGINT NOT NULL, cancelled_ms BIGINT
 );
+CREATE TABLE IF NOT EXISTS application_logs (
+    event_id VARCHAR PRIMARY KEY, timestamp_ms BIGINT NOT NULL, level VARCHAR NOT NULL,
+    service VARCHAR NOT NULL, instance VARCHAR NOT NULL, logger VARCHAR NOT NULL,
+    message VARCHAR NOT NULL, trace_id VARCHAR NOT NULL, span_id VARCHAR NOT NULL
+);

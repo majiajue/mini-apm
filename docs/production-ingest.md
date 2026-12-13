@@ -41,7 +41,7 @@ java -Xms512m -Xmx2g -cp 'collector/target/collector.jar:collector/target/lib/*'
 | `MINI_INGEST_MAX_MIB` | 8 | 每个遥测请求解压后的大小上限，超过返回 413。Quack 试点固定为 1 MiB。代理仍需设置请求体上限和读取超时 |
 | `MINI_WRITE_QUEUE_CAPACITY` | 10000 | 待写任务数，满时返回 503 和 `Retry-After`。任务数与字节内存占用需要分别预算 |
 | `MINI_WRITE_BATCH_SIZE` | 500 | 每事务最多处理的任务数，每个任务可包含多个 span 或指标点 |
-| `MINI_WRITE_FLUSH_MS` | 10 | 首任务入批后的最长合批等待，替代此前固定的 200 ms |
+| `MINI_WRITE_FLUSH_MS` | 10 | 从首任务入队开始计算的合批等待上限。内嵌模式首项已含多个遥测项或至少 16 条日志时最多等 2 ms |
 | `MINI_WRITE_TIMEOUT_MS` | 10000 | HTTP 写任务提交的等待上限。现有 Java exporter 默认单次读取超时 5000 ms，客户端更早超时的场景应依靠重试和幂等 |
 | `MINI_DUCKDB_THREADS` | 0 | 引擎内部线程数，0 使用 DuckDB 默认值 |
 | `MINI_DUCKDB_MEMORY_MB`、`MINI_DUCKDB_TEMP_LIMIT_MB` | 0 | 引擎缓冲管理器和临时文件空间上限。0 使用 DuckDB 默认值 |
@@ -248,10 +248,10 @@ python3 scripts/check-rotation-errors.py --binary collector-rust/target/release/
 | OTLP/HTTP 路由 | 当前映射 |
 |---|---|
 | `POST /v1/traces` | 写入 Span 父子关系、状态及异常事件。HTTP 状态兼容 `http.response.status_code` 和早期 `http.status_code` |
-| `POST /v1/logs` | 携带 Trace ID、Span ID、时间的 HTTP 访问日志或 ERROR、FATAL 应用日志。HTTP 访问日志需包含方法、路径和状态码 |
+| `POST /v1/logs` | 支持 TRACE、DEBUG、INFO、WARN、ERROR、FATAL 应用日志。带关联 ID、方法、路径和状态码的记录优先投影为 HTTP 访问日志 |
 | `POST /v1/metrics` | Gauge、Sum、显式 Histogram，保留单位、聚合时间性和桶。使用主端口的 `GET /api/metrics?service=…&instance=…` 查询 |
 
-支持 `application/x-protobuf`、`application/json` 和标准 gzip。兼容 `http.request.method`、`url.path` 以及旧语义字段。请求日志路径剔除查询参数与片段。结构化应用错误在写入前执行脱敏。缺失 ID 或时间、未关联的一般日志及不具备投影条件的记录会出现在 OTLP 的部分拒绝计数里。单请求最多 4,096 条记录并沿用 Collector 的解压和队列字节上限。 [OTLP 规范](https://opentelemetry.io/docs/specs/otlp/)
+支持 `application/x-protobuf`、`application/json` 和标准 gzip。兼容 `http.request.method`、`url.path` 以及旧语义字段。请求日志路径剔除查询参数与片段。应用日志按级别号优先、文本回退解析。没有 Trace ID 和 Span ID 的应用日志按资源属性保留服务与实例，缺失的来源使用 unknown_service 和 unknown。只给一种 ID、缺失时间、无法解析级别或缺失正文等记录会计入部分拒绝。保留已关联 ERROR 的原有事件标识和存储路径。单请求最多 4,096 条记录并沿用 Collector 的解压和队列字节上限。 [OTLP 规范](https://opentelemetry.io/docs/specs/otlp/)
 
 复验使用 Python OpenTelemetry SDK。将 `opentelemetry-exporter-otlp-proto-http` 装入测试虚拟环境后执行以下命令。脚本启动独立数据库和本地测试 CA，验证两种编码、旧协议、租户隔离及真实 HTTP 500。
 
@@ -680,6 +680,217 @@ Caused by: java.lang.IllegalStateException
 ```
 
 
+### 日志中心
+
+7072 的 `/#logs` 默认打开应用日志，支持 TRACE、DEBUG、INFO、WARN、ERROR 和 FATAL。搜索 `Order 1 loaded` 可以从成功请求的 INFO 打开调用节点。启动消息和定时任务不需要链路。切到“请求日志”可按路径和 HTTP 状态查 Tomcat 访问日志。链路页的“查看关联日志”按 Trace ID、Span ID 和节点前后各五分钟查询两类日志。
+
+#### 从应用日志文件接入
+
+在 Spring Boot 启用 `logging.file.name` 和 `logging.structured.format.file=logstash`。探针开启 `log.correlation.enabled=true` 可在已支持的 Servlet 请求中写入 MDC。用独立进程读取 JSON Lines，单行最多 128 KiB，每批最多 32 行，确认后更新游标。若应用没有输出某级别，采集进程无法补采。
+
+```bash
+python3 scripts/ship-application-logs.py /path/to/application.jsonl \
+  --service demo-order --instance order-01 \
+  --collector https://127.0.0.1:7072 --ca-file /path/to/ca.pem \
+  --token-file /run/secrets/mini_apm_ingest --follow
+```
+
+默认采集所有 Logger，可重复传入 `--logger-prefix demo.order.` 限定范围。字段为 `@timestamp`（含时区）、`level`、`logger_name`、`message`，可选成对的 `mini.apm.trace_id` 和 `mini.apm.span_id`。事件标识包含服务、实例、级别、关联标识、原时间、Logger、消息和文件偏移。同一文件重放可去重，同一毫秒内两个相同的物理行仍独立。更换来源、改变文件布局或从旧 ERROR 采集脚本重采历史时可能重复。每个文件只运行一种应用日志采集脚本，默认使用独立的 `.mini-apm.application.cursor.json`。
+
+#### 普通文本和多行堆栈
+
+```bash
+python3 scripts/ship-application-logs.py /var/log/orders/app.log \
+  --service orders --instance order-01 --format text --multiline auto \
+  --collector https://127.0.0.1:7072 --ca-file /path/to/ca.pem \
+  --token-file /run/secrets/mini_apm_ingest --follow
+```
+
+```text
+2026-12-13 10:30:00,001+0800 INFO demo.Import - Reading batch 42
+2026-12-13 10:30:00,002+0800 ERROR demo.Import - Bad quantity
+java.lang.IllegalArgumentException: invalid number
+    at demo.Import.run(Import.java:42)
+2026-12-13 10:30:00,003+0800 WARN demo.Import - Skipping row
+```
+
+- 文本文件使用 UTF-8。`auto`（默认）将缩进、常见 Java 异常类、Caused by、Suppressed 和 Python Traceback 等续行并入上一条。上例会产生三条事件。任意多行正文使用 `--multiline timestamp`，要求每个新事件以日期时间开头。每行独立用 `--multiline off`。不要把无时间戳的文件配置为 timestamp。
+- 支持 ISO 时间和示例格式，无时区按采集进程的本地时区解释。无时间用采集时间，无级别用 INFO。首行识别常见 Logger 前缀，缺省 stdout。首行成对的 `traceId`／`spanId` 或 `mini.apm.trace_id`／`mini.apm.span_id` 可关联调用。截取后的堆栈与正文一起入库和检索。敏感信息策略与现有应用日志一致。
+- 单事件大于 128 KiB 或无效 UTF-8 跳过并计入 skipped。每批最多 32 条，消息发出前按 UTF-8 截至 8 KiB，写前脱敏后保留 2 KiB。跟随模式下末行要换行，末组等待约 1 秒静默，更迟的续行可能另成一条。重试等待确认，按文件身份和字节位置断点续读，支持重命名轮转。不要在重试期间直接覆盖源文件。跨文件复制、copytruncate 后偏移复用或修改分组规则时无法保证精确去重。
+
+自定义客户端使用 `POST /v1/application-logs` 和所属租户的上报凭据，JSON 对象的 `entries` 包含 1–128 条记录。每条提供 64 位十六进制 `eventId`、毫秒 `timestamp`、`service`、`instance`、`level`、`logger`、`message`，可以同时省略 `traceId` 和 `spanId`。同一事件重试应保持标识不变，不同事件必须使用不同标识。消息上限 8 KiB，在写队列前按白名单重建并脱敏后最多保存 2 KiB。查看 `counts.applicationLogs` 了解新表行数，旧接口和已关联 OTLP ERROR 仍计入 `counts.applicationErrors`。已有探针协议不变。
+
+#### 检索与保护
+
+`POST /api/logs/search` 接收最多 16 KiB 的 JSON 对象。使用租户查询或管理凭据。审计记录请求 ID、路由和状态，页面不把正文写入地址。
+
+```json
+{"q":"Order 1 loaded","kind":"application","level":"INFO","limit":50}
+```
+
+- `fromMs`、`toMs` 为 epoch 毫秒闭区间，默认最近一小时，最长一天。`kind` 可选 `all`（API 默认）、`application`（界面默认，含旧 ERROR）、`request` 或 `error`（ERROR 和 FATAL）。`q` 按日志正文或请求路径查不区分大小写的字面子串。单个文本筛选最多 256 字节。
+- `service`、`instance`、`traceId`、`spanId` 精确匹配。应用日志的 `level`、`logger` 与访问日志的 `status`（100–599）互斥。搜索覆盖日志正文中保留的多行堆栈，不读独立的 Span 异常字段或 HTTP 请求体。
+- 响应有 `logs`、`fromMs`、`toMs`、`hasMore`、`nextCursor`。翻页沿用时间与筛选条件，原样传入上页的 `nextCursor` 作为 `cursor`。每页默认 50，最多 100。`link=matched` 支持跳转，`unlinked`、`missing` 和 `ambiguous` 分别表示无链路上下文、缺失或重复的节点。
+- 查看 `GET /api/system/status?light=true` 的 `logSearchAdmission`、`queryAdmission` 和写队列。每租户最多 32 个日志请求排队，等待超过 6 秒或队列已满时返回 503。默认两条读连接最多同时执行一条日志搜索，普通查询共用一个席位，链路有独立准入。
+- `MINI_LOG_HINT_HOURS=12` 可选。内嵌库启动时流式扫描最近有数据的 UTC 小时及之前 11 小时，每小时 128 KiB，每租户约 1.5 MiB。默认 0，最大 24。启动会多一次历史正文读取。至少三个字节的 ASCII 与常用汉字组合可跳过确定不匹配的历史前缀。相邻汉字对和 UTF-8 三字节片段共用位图，可能命中的小时仍精确检查。可搜索“库存不足”“订单42”等连续子串。选择「更多筛选 → 匹配方式 → 全部词」可按空格分隔最多八个词。例如 `{"kind":"application","match":"terms","q":"失败 订单"}` 可以命中“订单处理失败”。提交后增量补充分钟倒排和小时摘要，按事件时间滚动，覆盖范围内的迟到日志可直接补位。查看 `emptyLogRanges.summary` 的 `fromMs`、`throughMs`、`incrementalRows`、`paused`。增量计数含已处理的重放输入，不能用作去重行数。
+- 「中文分词（全部）」使用内置小词表。以下查询会把“订单失败”拆成“订单”和“失败”，可以找到“订单处理失败”。响应 `terms` 返回实际拆分。未知连续片段保留，不扩展同义词。不选匹配方式时仍查连续文本。`match=any` 按空格分词，匹配任意一个。每种分词方式最多 8 词。多级别使用英文逗号，其他条件同时生效。`exclude` 按一段连续文本排除，应用日志按脱敏后正文判断，大范围排除大量候选时建议缩短时间窗。
+
+```json
+{"kind":"application","match":"zh","q":"订单失败","level":"WARN,ERROR,FATAL","service":"orders","logger":"demo.orders.OrderService","exclude":"压测"}
+```
+
+- `MINI_LOG_PAGE_CACHE_KIB` 每租户默认 4096，范围 0–16384。设 0 禁用应用日志首页缓存。统计在 `emptyLogRanges.pageCache`，包含已用字节、预算、条目数、命中及未命中次数。字节数按序列化数据、时间戳和条目结构估算，不是进程内存上限。只复用最多 10 秒前、筛选一致、有效范围覆盖本次请求且足以判断下一页的脱敏结果。右端超过原始查询的命中另计入 `rollingHits`，已包含在 `hits` 中。最多 64 条目，按容量提前淘汰。链路写入按 Trace ID 指纹淘汰相关页，切换分区或清理时失效。日志写入使可能受影响的区间失效。空结果复用另计入 `emptyLogRanges.hits`。
+- `pageCache.spanBatches` 统计收到链路的写入批次，`spanInvalidations` 统计由这些写入移除的已缓存页面，`spanOverflows` 统计超过 256 个链路片段而清空缓存的批次。旧 ERROR 表有记录时，按服务或实例筛选且可能包含 ERROR 的查询在任意链路写入时失效。统计命中率请取同一时间窗内的命中增量除以命中和未命中增量之和，带游标和上下文请求不计入。
+
+#### 同实例上下文
+
+点击应用日志旁的“上下文”。也可将搜索返回的 `kind`、`eventId` 与 `timestamp` 原样 POST 到 `/api/logs/context`，带同一查询凭据。可选整数 `limit` 表示每侧条数（1–50，默认 10）。返回 `logs` 按时间正序，`anchorIndex` 是从 0 开始的目标位置，`hasEarlier` 和 `hasLater` 表示前后五分钟内是否还有记录。只取同一服务、同一实例的应用日志，跨级别、Logger 和链路。相同毫秒按 Trace ID、Span ID、来源和事件 ID 稳定排序，不能保证跨线程的原始写入顺序。锚点不存在或旧 ERROR 无法唯一定位实例时，返回空数组及 null 索引。访问日志仍按 Trace ID 和 Span ID 反查。
+
+#### 千万条应用日志复测
+
+在 `mini-apm/` 使用 JDK 17 或更高版本和已组装的 DuckDB JDBC。设置 `BINARY` 为 Rust Collector 可执行文件路径。使用新目录，测试库包含 10 小时，每小时 100 万行。生成器的离线内存预算为 3072 MB，与收集端分开。压测在私有副本上运行。输出目录包含临时凭据，对外只分享统计。
+
+```bash
+work=$(mktemp -d)
+java -Xmx192m --class-path 'collector/target/lib/*' scripts/fixtures/ApplicationLogSeed.java "$work/apps.duckdb" collector-rust/src/schema.sql 10
+for hours in 10 1; do
+  python3 scripts/benchmark-log-search.py --binary "$BINARY" --fixture "$work/apps.duckdb" \
+    --output "$work/range-$hours" --application --hours 10 --window "$hours" \
+    --clients 32 --rounds 100 --unique-misses --hint-hours 12
+done
+python3 scripts/check-application-logs.py --binary "$BINARY" --output "$work/check"
+```
+
+默认 `--profile demo` 给两个租户总计 512 MB DuckDB 预算、4 个数据库线程和 16 个 HTTP 工作名额，每租户 2 个读连接。第二租户用于隔离断言。预建 32 条 HTTPS 长连接，按变化的时间上界轮换 INFO、WARN 加服务、DEBUG、TRACE、ERROR、后台消息、最近日志和无命中。每八次有一次无命中，`--unique-misses` 让每次无命中的关键词不同。对照运行可移除 `--hint-hours 12`。不带 `--application` 的旧测试使用 `LogSearchSeed.java`，以访问日志和旧 ERROR 为主，两套结果分开比较。
+
+延迟从发起请求到收完响应。并发阶段另以单客户端逐条写入 INFO，并抽查与空载相同的 50 个 Trace ID。每约 100 ms 用 `ps` 采样收集端 RSS，启动与并发阶段分别统计。数据库内存参数不等于整个进程 RSS 上限。该测试不衡量千万行实时接入、深翻页、全部随机正文或双租户同时满载。
+
+#### 离线冷归档
+
+`archive-logs` 使用已关闭、完成检查点的单租户 DuckDB 文件，按 UTC 整小时的左闭右开区间导出新表 `application_logs`，目标必须是新目录。以下命令覆盖上面测试库的全部时间。用 `search-archive` 从标准输入读取筛选条件，查询区间为闭区间，最长 24 小时。
+
+```bash
+"$BINARY" archive-logs "$work/apps.duckdb" "$work/cold" 1699999200000 1700038800000
+echo '{"fromMs":1700000000000,"toMs":1700003600000,"level":"INFO","q":"Background reconciliation","limit":2}' | "$BINARY" search-archive "$work/cold"
+```
+
+每小时一个 ZSTD Parquet 文件，跳过空小时。回读行数一致后发布 `manifest.json`。读取检查文件类型和大小，不能据此证明防篡改。按租户控制文件权限、加密和备份。只保留新应用日志表，不含访问日志、旧 ERROR 和链路。导出不删除热数据，已有热库留存策略独立运行。
+
+#### 在线冷热联查
+
+给内嵌收集端配置 `MINI_LOG_ARCHIVE_ROOT=/srv/mini-apm/archive`，默认关闭。将单个租户的完整归档放在 `/srv/mini-apm/archive/<tenant-id>/` 下，例如默认租户使用 `default/manifest.json` 及同级分区。请由受信运维确认文件的租户归属。租户目录不存在时仅查热数据，已存在却缺少清单或分区校验失败则启动失败。每个目录一份快照，清单最多 4 MiB，禁止符号链接及 Unix 分区硬链接。每轮轮询该本地目录，先放入新文件，再原子替换清单，已发布文件不可原地覆盖。切换时保留旧文件至旧读者退出。新增分区检查列、行数和时间边界。刷新失败时沿用最近有效快照，前提是旧文件仍可读。外部刷新会停用旧的历史摘要，重启后重新构建。Quack 暂不支持挂载。
+
+页面搜索及上下文自动读两端，`archived=true` 对应“冷归档”。重复导出的同一事件优先显示热库行，要求事件 ID 对应的时间、内容与关联信息不可变。仅配置根目录时归档只读，运维自行管理其保留期。状态中的 `counts.applicationLogs` 只计热行，`emptyLogRanges.archive` 给出清单分区数和冷行数，存在重叠时不应直接相加。
+
+使用上方完整测试库构造不重叠的冷热数据，保留全部链路。以下三轮分别运行原搜索、跨分区混合搜索和上下文压测。每轮使用不同输出目录。
+
+```bash
+mkdir -m 700 "$work/archive"
+"$BINARY" archive-logs "$work/apps.duckdb" "$work/archive/default" 1699999200000 1700028000000
+java -Xmx192m --class-path 'collector/target/lib/*' scripts/fixtures/HotLogSubset.java \
+  "$work/apps.duckdb" "$work/hot.duckdb" collector-rust/src/schema.sql 1700028000000
+run_log_load() {
+  name=$1
+  shift
+  python3 scripts/benchmark-log-search.py --binary "$BINARY" --fixture "$work/hot.duckdb" \
+    --archive-root "$work/archive" --output "$work/$name" --application --hours 10 --window 10 \
+    --clients 32 --rounds 100 --unique-misses --hint-hours 12 "$@"
+}
+run_log_load standard
+run_log_load mixed --boundary 1700028000000
+run_log_load around --boundary 1700028000000 --context
+python3 scripts/check-log-tiers.py --binary "$BINARY" --output "$work/check-tiers"
+```
+
+混合轮将四分之一的查询上界放在冷侧，四分之一紧贴分界后，另一半靠近热库末尾。每组都含八种条件，空结果单独验证，其余断言每页实际来源。上下文轮使用分界附近及热库的 100 个锚点循环取前后各 10 条，验证顺序、来源实例、唯一性和锚点。
+
+#### 自动冷热分层与保留周期
+
+仅适用于 Rust 内嵌 DuckDB 的新应用日志表。默认关闭。设置在启动时读取，分区清单可在线刷新。请使用本地、单个收集端独占的新目录，每个租户一个子目录。不要将已有手工归档目录直接改为自动模式。以下示例保留最近 24 个完整 UTC 小时及当前小时在热库，冷数据默认不设过期时间。
+
+```bash
+mkdir -m 700 /srv/mini-apm/auto-logs
+export MINI_LOG_ARCHIVE_ROOT=/srv/mini-apm/auto-logs
+export MINI_LOG_HOT_HOURS=24
+export MINI_LOG_RETENTION_HOURS=0
+export MINI_LOG_TIER_INTERVAL_SECONDS=60
+export MINI_LOG_YIELD_MS=60
+export MINI_LOG_HINT_HOURS=12
+```
+
+- `MINI_LOG_HOT_HOURS` 默认 0，仅挂载。设为 1–87600 时启用托管。首次启动前停写并备份库，预留复制日志表、WAL 和临时文件的空间。第一次启动会在事务内转换表并校验行数，期间尚未就绪。转换后使用单写线程、每租户 16 MiB 过滤器和批量精确 ID 核查。过滤器饱和会增加复查，重启会重建。取消托管不会自动恢复主键，仍需挂载原目录才能查冷数据。回退到旧二进制前须恢复兼容备份。
+- `MINI_LOG_RETENTION_HOURS` 是冷热合计时长。默认 0 永久保留。非零必须大于正的热窗口且不超过 87600。如热窗口 24、总窗口 720，则早于当前 UTC 整点减 720 小时的托管分区会被物理删除，过期迟到数据也会清除。缩短前先检查备份。托管时通用 `MINI_RETENTION_HOURS` 和手工 purge 跳过该表，其他表策略不变。关闭托管前检查通用清理配置。
+- 每隔 `MINI_LOG_TIER_INTERVAL_SECONDS`（1–86400，默认 60）检查一次，跨租户串行，每轮最多从热库处理最旧的一个小时，积压需多轮。迟到行与已有小时合并后发布新版本。先同步并核对 Parquet，再发布清单，最后提交热库删除。中断可能留下重叠副本或未引用的文件，重叠结果按不可变 ID 去重。请保留原文件排查，勿手工改写托管清单。DuckDB 删除行后文件大小可能不会立即缩小。
+- 带租户查询凭据查看 `GET /api/system/status?light=true`。在 `logTiering` 中检查 `mode`、`running`、`lastOk`、`startedMs`、`finishedMs`、`failures`、`refreshes`、`movedRows` 和 `expiredRows`。累计数从本次进程启动时算起，迁移量含重放行。清单和文件大小校验不能防篡改。大分区、空间不足或清单接近 4 MiB 时应留意失败计数。
+
+#### 归档限速和存储视图
+
+- `MINI_LOG_YIELD_MS` 默认 60，允许 0–500。正值时每小时按待合并行数每 10 万条规划一个等时长分片，最多 12 片。数据倾斜时单片可能超过 10 万行。片间及删除前检查当前租户压力。日志或普通读准入出现排队时休眠一个配置周期，链路活跃或写队列超过一项时以 5 ms 间隔复查，链路查询耗时达到半个周期（最低 1 ms）时，还会等到最近一次慢查询结束后两个周期再继续，合计单次等待约以四个周期为限。可在 `logTiering.traceYields` 查看因慢查询延长让行的次数。设为 0 时后续写回单文件且不主动等待。该设置不限制每秒字节数。旧版收集端不能识别多文件小时，回退前须恢复兼容的热库及归档快照。
+- 低内存内嵌自动分层对大批热表删除临时调整 WAL 检查点阈值。持续上报时，归档发布后在提交前额外让行，等待预算为两倍 `MINI_LOG_YIELD_MS`，上限 120 ms。设为 0 可关闭让行，WAL 调整仍然生效。这段让行单独计入 `logTiering.lastMove.commitYieldUs`，不计入分片让行的 `delayedMs`。详见[批量写入与滚动时间窗口](design.md#11717-批量写入与滚动时间窗口)。
+- `GET /api/system/status?light=true` 的 `logTiering` 增加 `paused`、`yieldMs`、`yieldCount`、`delayedMs`、`activeHour`、`completedSlices` 和 `totalSlices`。进度表示当前 UTC 小时写完的分片数，核对、发布和热库提交成功后才累计 `movedRows`。让行次数和时间从进程启动开始累加。归档与上报共用数据库资源，遇到压力时积压可能增加。
+- 在 [7072 系统与存储](https://127.0.0.1:7072/?lang=zh-CN#system) 查看。完整接口 `GET /api/system/status?storage=true` 返回 `logStorage`。热库为应用日志表已落盘块的去重估算，未计内存增量、索引和溢出块，顶部数据库大小包含其他表。冷库使用清单文件实际大小，不含未发布文件。横条按行数显示，重叠时不能视为唯一行数。压缩节省比例按最新分区中最多 12 个文件的列块计算，等于 1 减压缩后字节与未压缩字节之比。该数值不代表整库节省率。自动模式每秒检查进度，只读模式每 10 秒刷新状态。配置在启动时生效，页面仅展示策略。
+- `MINI_LOG_HINT_HOURS` 启用时增加相邻汉字倒排。精确表最多 8192 个汉字对，超出时按需分配两组固定槽位。12 和 24 小时覆盖的倒排位图上限分别为 1.5 MiB 和 3 MiB，另有词项表及原小时摘要开销。查看 `emptyLogRanges.summary.hanTerms`（精确词项数）、`postingBytes`（全部倒排位图）、`overflowBytes`（其中的散列位图）和 `prunedMinutes`。候选必须通过原文检查。外部清单切换后旧摘要停止生效，需重启预热。
+- 每个租户的 `traceReservedReaders` 显示预留数。内嵌模式至少两条读连接时预留一条，链路列表、详情和相关节点查询使用 `traceAdmission`。单连接场景和 Quack 共用普通队列。执行线程、磁盘和引擎内存仍然共享。
+
+在 `mini-apm/` 下使用已打包的 `BINARY` 复测，选择距离下一整点足够远的时间开始，避免压测跨整点额外触发一轮。测试仅操作新建的临时库。
+
+```bash
+work=$(mktemp -d)
+start=$(python3 -c 'import time; print((int(time.time()) // 3600 - 10) * 3600000)')
+java -Xmx192m --class-path 'collector/target/lib/*' scripts/fixtures/ApplicationLogSeed.java \
+  "$work/zh.duckdb" collector-rust/src/schema.sql 10 "$start"
+python3 scripts/check-log-lifecycle.py --binary "$BINARY" --output "$work/lifecycle"
+python3 scripts/benchmark-log-search.py --binary "$BINARY" --fixture "$work/zh.duckdb" \
+  --tier-start-ms "$start" --application --hours 10 --window 10 --clients 32 \
+  --rounds 400 --hint-hours 12 --unique-misses --output "$work/run"
+```
+
+该轮每 7 秒检查一次，目标迁移三个小时。按请求开始时间和收集端维护起止时间将样本分为归档前、执行中、任务间隙和结束后。进程 RSS 约每 100 ms 采样，首次转换计入启动阶段。链路抽查及单条写入各独立循环，每次完成后等待 50 ms。详情在 `run/result.json`。另在并发阶段结束后测 15 次“小时切换核验”，核对每小时一个事件，结果单列在 `sparseChinese`。逐次扩展结束时间避免命中首页缓存。相同命令另选新输出目录，加 `--cache-kib 0` 比较关闭首页缓存的性能，或加 `--segmented` 验证中文分词、多个级别、Logger、全部词、任一词及排除短语的组合查询。保持运行足够久以覆盖三次迁移。可用 `--duckdb-mb 384 --cache-kib 1024` 比较较小的数据库和缓存预算，前者由两个租户分摊，后者按租户计算。进程 RSS 还包括数据库预算之外的分配和请求处理开销。
+
+#### 持续 Span 写入与大词表混合复测
+
+使用已打包的 Rust 收集端和上文的 `start`，选择新的工作目录，避免压测跨 UTC 整点。构造器直接采用托管分层使用的无主键应用日志表，保留原有链路索引。不要将生成的测试库用于生产。
+
+```bash
+work=$(mktemp -d)
+java -Xmx192m --class-path 'collector/target/lib/*' scripts/fixtures/ApplicationLogSeed.java \
+  "$work/rich.duckdb" collector-rust/src/schema.sql 10 "$start" --large-vocabulary
+python3 scripts/benchmark-log-search.py --binary "$BINARY" --fixture "$work/rich.duckdb" \
+  --tier-start-ms "$start" --application --hours 10 --window 10 --clients 32 \
+  --rounds 200 --hint-hours 12 --unique-misses --segmented --span-writes \
+  --large-vocabulary --output "$work/run"
+```
+
+- 本轮通过的配置为 `--duckdb-mb 512 --duckdb-threads 4 --cache-kib 4096`。数据库预算和线程数按两个租户分摊，首页缓存按租户计算。改为 384 MB、每租户 1024 KiB 缓存后，总线程数为 4 和 2 的两轮均出现 Span 上报 503 和归档失败。未确认根因。生产部署前需按实际写入、归档与检索负载复测，给进程额外留出内存。
+- 32 个搜索客户端之外，再循环查询链路、写入单条应用日志、写入每条含 8 个 Span 的 gzip 链路。每轮链路写入提交后等待 20 ms，应用日志写入和链路详情读取各等待 50 ms。属于闭环并发，实际写入速率随耗时改变。新链路 ID 与已有搜索结果无关，新增应用日志晚于查询窗口。关联冲突和晚到写入另由 `scripts/check-application-logs.py` 核验。
+- 构造 65536 种双字组合，每 10 笔订单更换一次，模拟大词表，不能代表自然中文分词质量。每 64 次搜索有 1 次变换双字词项，逐条核对预期时间与排序。另在并发后验证 20 个分散词项，每个词项对应 100 行，单列 `highCardinalityChinese`，不计入全程吞吐。
+- `result.json` 中 `pageReuse` 排除启动探测，`spanWrites` 是每批链路的 HTTP 耗时，`spansPerSecond` 按节点数计。`phases.during` 包含归档让行等待，`peakRssMiB` 是压测阶段收集端的采样峰值。若新机器过快，增加轮数并对照同样轮数的旧版本。
+
+#### 固定速率滚动窗口
+
+沿用上一节的测试库和起始时间。使用独立目录，预留完整的预热、压测、归档和结束校验时间，避免跨 UTC 整点。自动分层按当前整点选取三小时历史日志，跨整点会额外移走一小时，脚本将拒绝该轮。
+
+```bash
+python3 scripts/benchmark-log-search.py --binary "$BINARY" --fixture "$work/rich.duckdb" \
+  --tier-start-ms "$start" --application --hours 10 --window 10 --clients 32 \
+  --hint-hours 12 --unique-misses --segmented --span-writes --large-vocabulary \
+  --fixed-seconds 600 --batch-hz 10 --tier-interval 145 --duckdb-mb 512 \
+  --duckdb-threads 4 --output "$work/rolling"
+```
+
+- `--fixed-seconds` 替代每客户端轮数。搜索并发 32，另有一路链路详情查询、两条独立的定时写入流。每流四条 HTTPS 连接轮流发包，每秒各计划发送 10 批。每批 32 条 INFO 或 4 条各 8 个 Span 的 gzip 链路。写入延迟从计划时间算到 HTTP 回执，包含调度、排队和追赶积压的耗时。查看 `fixed.startDelay` 识别发包落后。QPS 和实际写入率以包含尾部请求排空的总时长计算。
+- 日志时钟从合成库末尾开始，与单调时钟同步前移。除每 64 次一次的大词表核验外，搜索使用滚动的十小时窗口。最新页与 INFO 组合查询须能看到窗口内已确认的新批次。检查每个响应的时间范围和条件、最终行数、写入拒绝与失败、冷热覆盖和三次分层。默认租户承担负载，第二租户只测隔离。
+- `result.json` 的 `intervals` 逐分钟列出读写分位数和采样 RSS。`phases.during` 按写入计划时间或查询开始时间落入维护起止区间统计，包含归档让行。监控 `logTiering.writeYields`、`telemetryTiming`、`storageTiming.commit` 和 WAL 文件大小。小预算下的自动分层会更频繁地做检查点，详细范围见[批量写入与滚动时间窗口](design.md#11717-批量写入与滚动时间窗口)。本机合成负载用于回归，部署时需要按实际日志级别、字段分布和磁盘性能重新验证。
+- 固定速率下，`moves[].during` 与 `moves[].after5s` 按每次维护分别统计期间和结束后 5 秒的两路批写与链路查询。`archiveAndRecovery` 汇总所有维护及其后 5 秒内的批写，每个计划时刻最多计一次。最后一次维护若靠近结束，恢复窗口可能不足 5 秒，需核对样本数。`worstScheduledMs` 记录每流全程最慢批次。结合 `moves[].lastMove` 区分文件导出、热表删除、清单发布及提交。
+- 可在命令中加 `--max-archive-write-p95-ms 100 --max-rss-mib 500`。脚本写出报告再校验。任一流的归档期间合并 P95 达到 100 ms、缺少样本，或收集端启动及混合负载两段中任一段的 RSS 采样峰值达到 500 MiB，均以非零退出。该检查不约束单次归档和全程 P99，需要单独审阅。RSS 间隔约 100 ms 加采样与状态请求耗时，可能漏掉短峰值，不含压测端。
+
+确认压测进程已关闭数据库后，可用下列命令只读核验。它合并该次新输出目录下的单代 Parquet 文件及热表，对照十个原始小时的计数与九列聚合哈希，并逐条链路检查节点数、按事件 ID 检查新增日志去重。适用于此处全新且无历史残留的固定速率压测目录。
+
+```bash
+java -Xmx128m --class-path 'collector/target/lib/*' scripts/fixtures/VerifyLogMix.java \
+  "$work/rich.duckdb" "$start" "$work/rolling"
+```
+
 ### 告警与写入并发压测
 
 从 `mini-apm/` 执行，先构建 Java Collector 和 Rust release。脚本使用新的回环端口和全新目录，无需接入现有 Collector。每轮创建 100 万个合成 MySQL 指标点和 100 条规则，16 路写入共 1 万条 gzip 链路，每条 8 个 Span。另有 2 路链路列表查询和随写入进度发起的 40 次人工评估。DuckDB 256 MiB、2 线程、1 条查询连接。进程 RSS 包含引擎预算以外的内存。
@@ -696,7 +907,7 @@ python3 scripts/benchmark-alert-writes.py --binary "$bin" --output "$work/burst"
 
 ### 大数据量查询压测
 
-Rust 内嵌 DuckDB 的 `MINI_QUERY_CONNECTIONS` 按租户设置，默认 2，允许 1 至 8，实际取值受该租户的 HTTP 查询配额限制。多个连接共享该租户的 DuckDB 实例和引擎内存预算。查询配额已满时，每租户最多再接纳 `min(4 × 查询配额, 64)` 个请求等待准入，最长 100 ms。等待席位满或超时返回 503 和 `Retry-After: 1`。状态接口 `queryAdmission` 返回活动配额 capacity、正在占用配额数 active、等待容量 waitCapacity、当前等待数 waiting、累计进入等待数 waited 和累计拒绝数 rejected。上述 100 ms 仅计入取得活动配额之前的等待。Quack 使用一个读会话和独立写会话。大响应的编码和网络缓冲也占用进程内存，调高读连接数前可使用下面的整天窗口测试对照 RSS。
+Rust 内嵌 DuckDB 的 `MINI_QUERY_CONNECTIONS` 按租户设置，默认 2，允许 1 至 8，实际取值受该租户的 HTTP 查询配额限制。多个连接共享该租户的 DuckDB 实例和引擎内存预算。查询配额已满时，每租户的每个独立准入队列最多再接纳 `min(4 × 查询配额, 64)` 个请求等待准入，最长 100 ms。等待席位满或超时返回 503 和 `Retry-After: 1`。状态接口 `queryAdmission` 返回活动配额 capacity、正在占用配额数 active、等待容量 waitCapacity、当前等待数 waiting、累计进入等待数 waited 和累计拒绝数 rejected。上述 100 ms 仅计入取得活动配额之前的等待。Quack 使用一个读会话和独立写会话。大响应的编码和网络缓冲也占用进程内存，调高读连接数前可使用下面的整天窗口测试对照 RSS。
 
 同一租户多人同步查看同一页时，Rust 会合并排队中的链路列表和指标快照查询。匹配所有解码后的参数，游标和时间窗也必须一致。只覆盖 `/api/traces` 列表与 `/api/metrics` 的普通快照和 `hostOverview`，不包含链路详情及其他专用视图。首个请求开始查询就关闭该组。无等待凑批时间，已返回的结果不会复用。各请求分别占用查询配额并独立审计。可用 `GET /api/system/status?light=true` 观察下列字段。
 

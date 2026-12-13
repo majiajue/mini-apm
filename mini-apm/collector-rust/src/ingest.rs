@@ -16,6 +16,7 @@ pub enum Kind {
     Process,
     RequestLogs,
     ApplicationErrors,
+    ApplicationLogs,
 }
 
 impl Kind {
@@ -26,6 +27,7 @@ impl Kind {
             "events" => Self::Event,
             "processes" => Self::Process,
             "request-logs" => Self::RequestLogs,
+            "application-logs" => Self::ApplicationLogs,
             "application-errors" => Self::ApplicationErrors,
             _ => return None,
         })
@@ -52,7 +54,9 @@ pub fn hex_id(s: &str, len: usize) -> bool {
 pub fn validate(kind: Kind, node: &Value) -> Result<()> {
     match kind {
         Kind::RequestLogs => return validate_request_logs(node),
-        Kind::ApplicationErrors => return validate_application_errors(node),
+        Kind::ApplicationErrors | Kind::ApplicationLogs => {
+            return validate_application_logs(node, matches!(kind, Kind::ApplicationLogs));
+        }
         _ => {}
     }
     required(node, "service")?;
@@ -106,19 +110,20 @@ pub fn validate(kind: Kind, node: &Value) -> Result<()> {
             required(node, "type")?;
         }
         Kind::Process => {}
-        Kind::RequestLogs | Kind::ApplicationErrors => unreachable!(),
+        Kind::RequestLogs | Kind::ApplicationErrors | Kind::ApplicationLogs => unreachable!(),
     }
     Ok(())
 }
 
-fn log_entries(node: &Value) -> Result<&Vec<Value>> {
+fn log_entries(node: &Value, optional_ids: bool) -> Result<&Vec<Value>> {
     let entries = node["entries"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("invalid entries"))?;
     ensure!((1..=128).contains(&entries.len()), "invalid log batch size");
     for row in entries {
         ensure!(
-            hex_id(required(row, "traceId")?, 32) && hex_id(required(row, "spanId")?, 16),
+            (optional_ids && row["traceId"].is_null() && row["spanId"].is_null())
+                || (hex_id(required(row, "traceId")?, 32) && hex_id(required(row, "spanId")?, 16)),
             "invalid correlation IDs"
         );
         ensure!(
@@ -130,7 +135,7 @@ fn log_entries(node: &Value) -> Result<&Vec<Value>> {
 }
 
 fn validate_request_logs(node: &Value) -> Result<()> {
-    for row in log_entries(node)? {
+    for row in log_entries(node, false)? {
         ensure!(
             (100..=599).contains(&integer(row, "status")?),
             "invalid HTTP status"
@@ -151,10 +156,27 @@ fn validate_request_logs(node: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validate_application_errors(node: &Value) -> Result<()> {
-    for row in log_entries(node)? {
+pub fn log_level(level: &str) -> bool {
+    matches!(
+        level,
+        "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR" | "FATAL"
+    )
+}
+fn validate_application_logs(node: &Value, general: bool) -> Result<()> {
+    for row in log_entries(node, general)? {
         ensure!(hex_id(required(row, "eventId")?, 64), "invalid event ID");
-        ensure!(row["level"] == "ERROR", "invalid log level");
+        if general {
+            ensure!(log_level(required(row, "level")?), "invalid log level");
+            for key in ["service", "instance"] {
+                let label = required(row, key)?;
+                ensure!(
+                    label.len() <= 256 && !label.chars().any(char::is_control),
+                    "invalid log label"
+                );
+            }
+        } else {
+            ensure!(row["level"] == "ERROR", "invalid log level");
+        }
         let logger = required(row, "logger")?;
         ensure!(
             logger.len() <= 256 && !logger.chars().any(char::is_control),
@@ -248,6 +270,13 @@ const REQUEST_LOGS: Table = Table {
     ignored: None,
     json: None,
 };
+const APPLICATION_LOGS: Table = Table {
+    name: "application_logs",
+    columns: "event_id,timestamp_ms,level,service,instance,logger,message,trace_id,span_id",
+    keys: &[0],
+    ignored: None,
+    json: None,
+};
 const APPLICATION_ERRORS: Table = Table {
     name: "application_errors",
     columns: "trace_id,span_id,event_id,timestamp_ms,logger,message",
@@ -270,9 +299,18 @@ const SEEN: Table = Table {
     json: None,
 };
 
-pub fn init_writer(db: Db<'_>) -> Result<bool> {
+pub struct Layout {
+    direct: bool,
+    logs: crate::log_keys::Keys,
+}
+
+pub fn init_writer(db: Db<'_>, managed: bool) -> Result<Layout> {
+    let logs = crate::log_keys::Keys::prepare(db, managed)?;
     if db.remote {
-        return Ok(false);
+        return Ok(Layout {
+            direct: false,
+            logs,
+        });
     }
     for table in [
         &TRACES,
@@ -283,6 +321,7 @@ pub fn init_writer(db: Db<'_>) -> Result<bool> {
         &PROCESSES,
         &REQUEST_LOGS,
         &APPLICATION_ERRORS,
+        &APPLICATION_LOGS,
     ] {
         db.exec(&format!(
             "CREATE TEMP TABLE batch_{} AS SELECT {} FROM {} WHERE false",
@@ -299,11 +338,14 @@ pub fn init_writer(db: Db<'_>) -> Result<bool> {
          AND table_name IN ('traces','spans') ORDER BY table_name",
         &[],
     )?;
-    Ok(keys
-        == [
-            "spans:trace_id,service,instance,span_id",
-            "traces:trace_id,service,instance,root_span_id",
-        ])
+    Ok(Layout {
+        logs,
+        direct: keys
+            == [
+                "spans:trace_id,service,instance,span_id",
+                "traces:trace_id,service,instance,root_span_id",
+            ],
+    })
 }
 
 fn value(node: &Value, key: &str) -> D {
@@ -419,18 +461,18 @@ pub enum TraceWrite {
 pub fn write<'a>(
     db: Db<'_>,
     tasks: impl Iterator<Item = (Kind, &'a Value)> + Clone,
-    direct: bool,
+    layout: &mut Layout,
     mode: &mut TraceWrite,
     timing: &crate::timing::Timings,
 ) -> Result<()> {
     let result = db.transaction_timed(Some(timing), |db| {
-        write_rows_for_batch(db, tasks.clone(), direct, mode)
+        write_rows_for_batch(db, tasks.clone(), layout.direct, mode, &mut layout.logs)
     });
     if result.is_err() && *mode == TraceWrite::Fallback {
         // An appender failure invalidates the whole transaction, including any
         // trace headers already written. Replay once with full equality checks.
         return db.transaction_timed(Some(timing), |db| {
-            write_rows_for_batch(db, tasks, false, mode)
+            write_rows_for_batch(db, tasks, false, mode, &mut layout.logs)
         });
     }
     result
@@ -450,6 +492,7 @@ fn write_rows_for_batch<'a>(
     tasks: impl Iterator<Item = (Kind, &'a Value)>,
     direct: bool,
     mode: &mut TraceWrite,
+    keys: &mut crate::log_keys::Keys,
 ) -> Result<()> {
     let now = crate::now();
     let mut traces = BTreeMap::new();
@@ -459,6 +502,7 @@ fn write_rows_for_batch<'a>(
     let mut otlp_processes = BTreeMap::new();
     let mut events = BTreeMap::new();
     let mut request_logs = BTreeMap::new();
+    let mut application_logs = BTreeMap::new();
     let mut application_errors = BTreeMap::new();
     let mut processes = BTreeMap::new();
     let mut seen = BTreeSet::new();
@@ -475,6 +519,26 @@ fn write_rows_for_batch<'a>(
                         value(row, "method"),
                         value(row, "path"),
                         number(row, "status"),
+                    ],
+                )?;
+            }
+            continue;
+        }
+        if let Kind::ApplicationLogs = kind {
+            for row in node["entries"].as_array().unwrap() {
+                insert(
+                    &mut application_logs,
+                    &APPLICATION_LOGS,
+                    vec![
+                        value(row, "eventId"),
+                        number(row, "timestamp"),
+                        value(row, "level"),
+                        value(row, "service"),
+                        value(row, "instance"),
+                        value(row, "logger"),
+                        value(row, "message"),
+                        text(row["traceId"].as_str().unwrap_or_default()),
+                        text(row["spanId"].as_str().unwrap_or_default()),
                     ],
                 )?;
             }
@@ -648,7 +712,7 @@ fn write_rows_for_batch<'a>(
                     ],
                 );
             }
-            Kind::RequestLogs | Kind::ApplicationErrors => unreachable!(),
+            Kind::RequestLogs | Kind::ApplicationErrors | Kind::ApplicationLogs => unreachable!(),
         }
     }
     if direct && !traces.is_empty() {
@@ -672,6 +736,43 @@ fn write_rows_for_batch<'a>(
         flush(db, table, rows.into_values(), |db, source| {
             write_rows(db, table, source)
         })?;
+    }
+    if !application_logs.is_empty() {
+        // Managed tables have a single writer. Only skip staging if every
+        // event is definitely absent. Record ALL keys even after a possible
+        // replay. Bits left by rollback only cause extra equality checks.
+        let mut check_ids = false;
+        if !keys.indexed() {
+            for key in application_logs.keys() {
+                check_ids |= keys.record(&key[0]);
+            }
+        }
+        if !keys.indexed() && !check_ids {
+            let mut rows: Vec<_> = application_logs.into_values().collect();
+            rows.sort_unstable_by_key(|row| match row[1] {
+                D::BigInt(ts) => ts,
+                _ => unreachable!("validated timestamp"),
+            });
+            append_new(db, &APPLICATION_LOGS, rows.into_iter())?;
+        } else {
+            flush(
+                db,
+                &APPLICATION_LOGS,
+                application_logs.into_values(),
+                |db, source| {
+                    let sql = if keys.indexed() {
+                        format!(
+                            "INSERT INTO application_logs SELECT * FROM {source} ORDER BY timestamp_ms ON CONFLICT DO NOTHING"
+                        )
+                    } else {
+                        format!(
+                            "INSERT INTO application_logs SELECT * FROM {source} WHERE event_id NOT IN (SELECT event_id FROM application_logs SEMI JOIN {source} USING(event_id)) ORDER BY timestamp_ms"
+                        )
+                    };
+                    db.exec(&sql)
+                },
+            )?;
+        }
     }
     flush(
         db,
@@ -831,6 +932,55 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn managed_log_batch_sorts_new_rows_and_checks_mixed_replays() -> Result<()> {
+        let conn = duckdb::Connection::open_in_memory()?;
+        let db = Db {
+            conn: &conn,
+            remote: false,
+        };
+        db.initialize()?;
+        let mut layout = init_writer(db, true)?;
+        let timing = crate::timing::Timings::default();
+        let mut mode = TraceWrite::Staged;
+        let mut submit = |times: &[i64]| {
+            let rows = times
+                .iter()
+                .map(|t| {
+                    json!({"eventId":format!("{t:064x}"),
+                "timestamp":t,"service":"shop","instance":"a","logger":"w",
+                "level":"INFO","message":"订单"})
+                })
+                .collect::<Vec<_>>();
+            let batch = json!({"entries":rows});
+            write(
+                db,
+                [(Kind::ApplicationLogs, &batch)].into_iter(),
+                &mut layout,
+                &mut mode,
+                &timing,
+            )
+        };
+        submit(&[3, 1, 2, 2])?;
+        assert_eq!(
+            db.strings(
+                "SELECT timestamp_ms::VARCHAR FROM application_logs ORDER BY rowid",
+                &[]
+            )?,
+            ["1", "2", "3"]
+        );
+        submit(&[2, 4, 1])?;
+        submit(&[4, 3])?;
+        assert_eq!(
+            db.strings(
+                "SELECT timestamp_ms::VARCHAR FROM application_logs ORDER BY timestamp_ms",
+                &[]
+            )?,
+            ["1", "2", "3", "4"]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn direct_append_requires_both_primary_keys() -> Result<()> {
         for missing in ["traces", "spans", "neither"] {
             let conn = duckdb::Connection::open_in_memory()?;
@@ -845,7 +995,8 @@ mod tests {
                      DROP TABLE {missing}; ALTER TABLE old_rows RENAME TO {missing}"
                 ))?;
             }
-            let direct = init_writer(db)?;
+            let mut layout = init_writer(db, false)?;
+            let direct = layout.direct;
             assert_eq!(direct, missing == "neither");
             let node = json!({"service":"demo","instance":"a","traceId":"t","rootSpanId":"s",
                 "spans":[{"spanId":"s","kind":"ENTRY","name":"root","component":"http",
@@ -855,7 +1006,7 @@ mod tests {
             write(
                 db,
                 [(Kind::Trace, &node)].into_iter(),
-                direct,
+                &mut layout,
                 &mut mode,
                 &timing,
             )?;
@@ -870,7 +1021,7 @@ mod tests {
             write(
                 db,
                 [(Kind::Trace, &node)].into_iter(),
-                direct,
+                &mut layout,
                 &mut mode,
                 &timing,
             )?;

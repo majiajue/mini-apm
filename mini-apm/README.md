@@ -99,16 +99,20 @@ Linux 上可按 PID 或 PID 文件[启用独立进程采样](deploy/infra/README
 
 Rust Collector 默认在回环地址的 7072 端口使用 HTTPS，沿用探针数据格式和控制台 HTML。多租户使用独立的内嵌 DuckDB 文件，单租户可通过 `MINI_STORAGE_BACKEND=quack` 试用独立存储进程。安装、启动和对照测试命令见 [Rust Collector 试点](../docs/production-ingest.md#rust-collector-试点)。
 
+进入 [7072 日志中心](https://127.0.0.1:7072/#logs)，用查询凭据登录。默认搜索应用日志，可按级别、服务、实例和正文搜索 INFO、DEBUG、WARN 等消息，启动与后台日志可以没有链路。切换到“请求日志”可查路径。对带关联 ID 的应用日志，点“查看链路”定位节点。点“返回日志”恢复刚才的结果，点“查看关联日志”则按 Trace ID 与 Span ID 查看该节点的请求日志和应用日志。点“上下文”查看同一实例前后五分钟的应用日志。文件采集支持 JSON Lines 和 `--format text`，可按时间戳合并多行。内嵌库配置 `MINI_LOG_ARCHIVE_ROOT` 后同时查热库与按小时归档的 Parquet，来自文件的结果有“冷归档”标记。在“更多筛选”选择“中文分词（全部）”，输入 `订单失败` 可找到“订单处理失败”。支持按空格匹配全部词或任一词、排除短语和多级别组合查询。可选的中文倒排随写入增量更新，精确词表满后用固定大小的分钟位图缩小扫描范围。持续写入 Span 时按 Trace ID 失效相关缓存。滚动查询按日志级别跟踪可复用区间，自动归档会给正在执行的写入让行。可用[固定速率滚动窗口压测](../docs/production-ingest.md#固定速率滚动窗口)核对批量写入延迟、命中率和内存峰值。详见[混合读写复测](../docs/production-ingest.md#持续-span-写入与大词表混合复测)。清单可在线刷新。[自动分层和保留周期](../docs/production-ingest.md#自动冷热分层与保留周期)需单独配置，默认不自动迁移或过期清理。需先接入相应日志源。详见[应用日志接入、归档和千万条复测](../docs/production-ingest.md#日志中心)。
+
+[千万级固定速率混合压测](../docs/production-ingest.md#固定速率滚动窗口)可加 `--max-archive-write-p95-ms 100 --max-rss-mib 500` 检查归档期间两路写入和收集端内存。详见[逐分区结果和局限](../docs/progress.md#466-批量写入长尾与归档提交停顿)。
+
 macOS 和 Linux 可用 `DUCKDB_LIB_DIR=/path/to/duckdb bash scripts/package-rust.sh dist/collector-local` 离线打包。输出需为新目录，部署时将可执行文件和同版 DuckDB 动态库一起移动。证书、租户配置和数据库单独保管。详见[部署步骤](../docs/production-ingest.md#rust-collector-试点)。
 
 Rust 内嵌 DuckDB 默认每租户复用 2 条读连接（`MINI_QUERY_CONNECTIONS`），查询与写入可同时进行。同一租户排队中的相同链路列表或指标快照请求会共享一次查询。打开 `/api/system/status?light=true` 可查看 `queryCoalescing` 中的排队、取数、编码耗时和大响应发送状态 `largeResponses`。基准数据生成及并发读写测试见[大数据量查询压测](../docs/production-ingest.md#大数据量查询压测)。
 
-在「系统与存储」可分别查看遥测写入和告警操作的排队耗时、事务耗时、峰值和拒绝数。Rust 内嵌模式默认每租户使用一个独立告警连接和 8 个等待席位。内存紧张时可设置 `MINI_ALERT_QUEUE_CAPACITY=0` 并重启，恢复共用写队列。详见[配置与统计口径](../docs/production-ingest.md#告警队列与写入耗时)和[并发对照压测](../docs/production-ingest.md#告警与写入并发压测)。
+在「系统与存储」可查看[日志冷热容量、压缩率、归档进度、链路预留席位和保留策略](../docs/production-ingest.md#归档限速和存储视图)，也可分别查看遥测写入和告警操作的排队耗时、事务耗时、峰值和拒绝数。Rust 内嵌模式默认每租户使用一个独立告警连接和 8 个等待席位。内存紧张时可设置 `MINI_ALERT_QUEUE_CAPACITY=0` 并重启，恢复共用写队列。详见[配置与统计口径](../docs/production-ingest.md#告警队列与写入耗时)和[并发对照压测](../docs/production-ingest.md#告警与写入并发压测)。
 
 遇到超时，可用租户查询凭据访问 `GET /api/system/status?light=true`。按 `storageTiming` 的慢操作时间定位写入、提交、查询或审计耗时，再核对客户端回执与入库条数。详见[分阶段定位超时](../docs/production-ingest.md#分阶段定位超时)。
 
-7072 启动需要 TLS 证书、私钥及租户配置。每个租户配置上报、只读查询和管理凭据。Java、Node.js、Python 探针和两个日志采集脚本支持 `MINI_INGEST_TOKEN_FILE`。控制台以查询或管理令牌登录，登录、查询和管理请求写审计日志。应用 ERROR 日志在写入前脱敏。配置与持续混合压测命令见 [生产参数与异常采集](../docs/production-ingest.md#上报查询与管理鉴权)。
+7072 启动需要 TLS 证书、私钥及租户配置。每个租户配置上报、只读查询和管理凭据。Java、Node.js、Python 探针和日志采集脚本支持 `MINI_INGEST_TOKEN_FILE`。控制台以查询或管理令牌登录，登录、查询和管理请求写审计日志。应用日志正文和 Logger 在写入前脱敏。配置与持续混合压测命令见 [生产参数与异常采集](../docs/production-ingest.md#上报查询与管理鉴权)。
 
 使用 `MINI_TLS_BUNDLE_DIR` 和 `scripts/publish-tls-bundle.py` 可以热轮换证书。`scripts/archive-audit-s3.py` 提供 S3 Object Lock 集中归档和链校验。`scripts/benchmark-rotation-soak.py` 可执行双租户 24 小时持续验收，并在运行中换证。
 
-设置 `MINI_OTLP_PORT=4318` 后，标准 OpenTelemetry 客户端可以通过独立 HTTPS 端口上报链路、带关联 ID 的日志及指标。运行时指标页支持标准 JVM 指标和 HTTP 请求直方图。协议、鉴权与 [SDK 接入和混合压测命令](../docs/production-ingest.md#otlphttp-接入)见部署文档。
+设置 `MINI_OTLP_PORT=4318` 后，标准 OpenTelemetry 客户端可以通过独立 HTTPS 端口上报链路、应用日志及指标。运行时指标页支持标准 JVM 指标和 HTTP 请求直方图。协议、鉴权与 [SDK 接入和混合压测命令](../docs/production-ingest.md#otlphttp-接入)见部署文档。

@@ -16,17 +16,6 @@ import threading
 import time
 from urllib.parse import urlencode
 
-from opentelemetry._logs import SeverityNumber
-from opentelemetry.exporter.otlp.proto.http import Compression
-from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
-from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.trace import SpanKind, Status, StatusCode
-
 HERE = Path(__file__).resolve().parent
 fixtures = runpy.run_path(str(HERE / "benchmark-tenants.py"))
 
@@ -48,6 +37,17 @@ def http_call(connection, method, path, token, status, body=None, mime=None, gzi
 
 
 def exercise(legacy, receiver, tokens, ca, legacy_port, otlp_port):
+    from opentelemetry._logs import SeverityNumber
+    from opentelemetry.exporter.otlp.proto.http import Compression
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.trace import SpanKind, Status, StatusCode
+
     t = tokens["default"]
     other = tokens["tenant-b"]
     json_mime = "application/json"
@@ -90,6 +90,9 @@ def exercise(legacy, receiver, tokens, ca, legacy_port, otlp_port):
         assert int(result["partialSuccess"]["rejectedSpans"]) == 1
         missing = {"resourceLogs":[{"scopeLogs":[{"logRecords":[{"severityNumber":9,
                    "body":{"stringValue":"uncorrelated"},"timeUnixNano":str(stamp)}]}]}]}
+        response = json.loads(http_call(conn,"POST","/v1/logs",t["ingest"],200,json.dumps(missing).encode(),json_mime))
+        assert "partialSuccess" not in response or not int(response["partialSuccess"].get("rejectedLogRecords",0))
+        missing["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0].pop("timeUnixNano")
         response = json.loads(http_call(conn,"POST","/v1/logs",t["ingest"],200,json.dumps(missing).encode(),json_mime))
         assert int(response["partialSuccess"]["rejectedLogRecords"]) == 1
         oversized = b"0" * (1024*1024+1)
@@ -196,9 +199,14 @@ def exercise(legacy, receiver, tokens, ca, legacy_port, otlp_port):
 
 
 @contextmanager
-def collector(args, *, memory_mb=512, threads=4, query_connections=None, docker_host=False):
+def collector(args, *, memory_mb=512, threads=4, query_connections=None, docker_host=False, seed=None):
     output=args.output.resolve()
     output.mkdir(mode=0o700,parents=True)
+    if seed is not None:
+        import shutil
+        for name in ("mini-apm.duckdb", "mini-apm.duckdb.wal"):
+            if (seed/name).exists():
+                shutil.copyfile(seed/name,output/name)
     certs=output/"tls"
     fixtures["certificates"](certs, docker_host=docker_host)
     tokens=fixtures["credentials"](output)

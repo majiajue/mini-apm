@@ -14,7 +14,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 BATCH_SIZE = 128
 
 
-def read_batch(log, parse, max_line, batch_size=BATCH_SIZE):
+def read_batch(log, parse, max_line, batch_size=BATCH_SIZE, *, with_offset=False):
     entries, skipped = [], 0
     for _ in range(batch_size):
         start = log.tell()
@@ -35,7 +35,7 @@ def read_batch(log, parse, max_line, batch_size=BATCH_SIZE):
             log.seek(start)
             break
         try:
-            row = parse(raw)
+            row = parse(raw, start) if with_offset else parse(raw)
         except (UnicodeError, ValueError, OverflowError, RecursionError, OSError):
             row = None
         if row is None:
@@ -119,22 +119,28 @@ def ship(args, endpoint, parse, max_line, batch_size):
                 if start > stat.st_size:
                     log.seek(0)
                     start = 0
-                entries, skipped = read_batch(log, parse, max_line, batch_size)
+                if getattr(args, "format", None) == "text":
+                    from _text_log import read_text_batch
+                    entries, skipped = read_text_batch(log, args, max_line, batch_size)
+                else:
+                    entries, skipped = read_batch(log, parse, max_line, batch_size,
+                                                  with_offset=endpoint == "/v1/application-logs")
                 end = log.tell()
                 if end != start:
-                    try:
-                        if entries:
+                    # Freeze the bounded batch until acknowledged. In particular,
+                    # an appended line cannot change a retried multiline event.
+                    while entries:
+                        try:
                             post(url, entries, headers, open_request)
-                    except (URLError, TimeoutError, HTTPException) as error:
-                        retryable = not isinstance(error, HTTPError) or error.code in (408, 429, 500, 502, 503, 504)
-                        if isinstance(error, URLError) and isinstance(error.reason, ssl.SSLCertVerificationError):
-                            retryable = False
-                        if not args.follow or not retryable:
-                            raise
-                        print("log delivery unavailable; retrying", file=sys.stderr, flush=True)
-                        log.seek(start)
-                        time.sleep(1)
-                        continue
+                            break
+                        except (URLError, TimeoutError, HTTPException) as error:
+                            retryable = not isinstance(error, HTTPError) or error.code in (408, 429, 500, 502, 503, 504)
+                            if isinstance(error, URLError) and isinstance(error.reason, ssl.SSLCertVerificationError):
+                                retryable = False
+                            if not args.follow or not retryable:
+                                raise
+                            print("log delivery unavailable; retrying", file=sys.stderr, flush=True)
+                            time.sleep(1)
                     save_checkpoint(state, stat, end)
                     checkpoint = position(stat, end)
                     print(f"logs sent={len(entries)} skipped={skipped}", flush=True)

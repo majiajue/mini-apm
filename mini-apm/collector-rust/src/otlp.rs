@@ -427,12 +427,16 @@ fn trace_item(
     }))
 }
 
-fn error_log(log: &LogRecord) -> bool {
-    (17..=24).contains(&log.severity_number)
-        || (log.severity_number == 0
-            && ["error", "fatal"]
-                .iter()
-                .any(|level| log.severity_text.eq_ignore_ascii_case(level)))
+fn log_level(log: &LogRecord) -> Option<&'static str> {
+    let levels = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"];
+    match log.severity_number {
+        1..=24 => Some(levels[((log.severity_number - 1) / 4) as usize]),
+        0 if log.severity_text.eq_ignore_ascii_case("warning") => Some("WARN"),
+        0 => levels
+            .into_iter()
+            .find(|v| v.eq_ignore_ascii_case(&log.severity_text)),
+        _ => None,
+    }
 }
 
 fn body_string(body: Option<AnyValue>) -> Option<String> {
@@ -485,9 +489,17 @@ fn json_body(body: any_value::Value, depth: usize) -> Value {
     }
 }
 
-fn log_item(log: LogRecord, scope: Option<&str>) -> Option<(Kind, Value)> {
-    let trace = id(&log.trace_id, 16)?;
-    let span = id(&log.span_id, 8)?;
+fn log_item(
+    log: LogRecord,
+    scope: Option<&str>,
+    service: &str,
+    instance: &str,
+) -> Option<(Kind, Value)> {
+    let (trace, span) = if log.trace_id.is_empty() && log.span_id.is_empty() {
+        (None, None)
+    } else {
+        (Some(id(&log.trace_id, 16)?), Some(id(&log.span_id, 8)?))
+    };
     let time = if log.time_unix_nano != 0 {
         log.time_unix_nano
     } else {
@@ -497,11 +509,13 @@ fn log_item(log: LogRecord, scope: Option<&str>) -> Option<(Kind, Value)> {
     if timestamp == 0 {
         return None;
     }
-    if let (Some(method), Some(path), Some(status)) = (
-        http_method(&log.attributes),
-        http_path(&log.attributes),
-        http_status(&log.attributes),
-    ) {
+    if trace.is_some()
+        && let (Some(method), Some(path), Some(status)) = (
+            http_method(&log.attributes),
+            http_path(&log.attributes),
+            http_status(&log.attributes),
+        )
+    {
         return Some((
             Kind::RequestLogs,
             json!({
@@ -510,14 +524,24 @@ fn log_item(log: LogRecord, scope: Option<&str>) -> Option<(Kind, Value)> {
             }),
         ));
     }
-    if !error_log(&log) {
-        return None;
-    }
+    let level = log_level(&log)?;
     let logger = label(
         string(&log.attributes, &["logger.name", "log.logger"]).or(scope),
         "otlp",
     );
     let message = body_string(log.body)?;
+    // Keep the existing correlated ERROR identity stable across upgrades.
+    if level != "ERROR" || trace.is_none() {
+        let identity = json!([service, instance, trace, span, time, level, logger, message]);
+        return Some((
+            Kind::ApplicationLogs,
+            json!({
+                "service":service,"instance":instance,"traceId":trace,"spanId":span,
+                "eventId":hex::encode(Sha256::digest(identity.to_string().as_bytes())),
+                "timestamp":timestamp,"level":level,"logger":logger,"message":message
+            }),
+        ));
+    }
     let identity = json!([trace, span, time, logger, message]);
     let event = hex::encode(Sha256::digest(identity.to_string().as_bytes()));
     Some((
@@ -532,8 +556,19 @@ fn log_item(log: LogRecord, scope: Option<&str>) -> Option<(Kind, Value)> {
 fn logs(request: ExportLogsServiceRequest) -> Result<(Vec<Item>, i64), ApiError> {
     let mut requests = Vec::new();
     let mut errors = Vec::new();
+    let mut application = Vec::new();
     let mut rejected = 0;
     for resource in request.resource_logs {
+        let attrs = resource
+            .resource
+            .as_ref()
+            .map(|r| r.attributes.as_slice())
+            .unwrap_or_default();
+        let service = label(string(attrs, &["service.name"]), "unknown_service");
+        let instance = label(
+            string(attrs, &["service.instance.id", "host.name"]),
+            "unknown",
+        );
         for scope in resource.scope_logs {
             let logger = scope
                 .scope
@@ -541,10 +576,13 @@ fn logs(request: ExportLogsServiceRequest) -> Result<(Vec<Item>, i64), ApiError>
                 .map(|s| s.name.as_str())
                 .filter(|s| !s.trim().is_empty());
             for log in scope.log_records {
-                if requests.len() + errors.len() + rejected as usize == MAX_RECORDS {
+                if requests.len() + errors.len() + application.len() + rejected as usize
+                    == MAX_RECORDS
+                {
                     return Err(ApiError::Limit);
                 }
-                match log_item(log, logger) {
+                match log_item(log, logger, &service, &instance) {
+                    Some((Kind::ApplicationLogs, item)) => application.push(item),
                     Some((Kind::RequestLogs, item)) => requests.push(item),
                     Some((Kind::ApplicationErrors, item)) => errors.push(item),
                     None => rejected += 1,
@@ -556,6 +594,7 @@ fn logs(request: ExportLogsServiceRequest) -> Result<(Vec<Item>, i64), ApiError>
     let items = [
         (Kind::RequestLogs, requests),
         (Kind::ApplicationErrors, errors),
+        (Kind::ApplicationLogs, application),
     ]
     .into_iter()
     .flat_map(|(kind, rows)| {

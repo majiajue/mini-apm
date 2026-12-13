@@ -1,4 +1,4 @@
-//! Normalize application ERROR records at the collector boundary, independently of the shipper.
+//! Normalize application log records at the collector boundary, independently of the shipper.
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{borrow::Cow, sync::LazyLock};
@@ -139,7 +139,8 @@ pub fn application_batch(input: &Value) -> Value {
         .map(|row| {
             json!({
                 "traceId":row["traceId"],"spanId":row["spanId"],"eventId":row["eventId"],
-                "timestamp":row["timestamp"],"level":"ERROR",
+                "timestamp":row["timestamp"],"level":row["level"],
+                "service":row["service"].as_str().map(logger),"instance":row["instance"].as_str().map(logger),
                 "logger":logger(row["logger"].as_str().unwrap()),
                 "message":message(row["message"].as_str().unwrap())
             })

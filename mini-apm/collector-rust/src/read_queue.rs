@@ -143,7 +143,8 @@ impl Pending {
     ) -> Api {
         let queued = Instant::now();
         // Followers count against the same tenant's admission limit as any other read.
-        let permit = Arc::new(app.reads.acquire().await?);
+        let trace = Arc::ptr_eq(self, &app.trace_queue);
+        let permit = Arc::new(app.gate(trace).acquire().await?);
         let (mut receiver, leader) = self.join(query);
         if let Some(leader) = leader {
             let permit = permit.clone();
@@ -152,7 +153,7 @@ impl Pending {
             tokio::spawn(async move {
                 // On any error the sender closes and every receiver gets a retryable 503.
                 let _ = app
-                    .read_admitted(queued, permit, move |db| {
+                    .read_admitted(trace, queued, permit, move |db| {
                         let Leader {
                             registration,
                             result,
@@ -209,6 +210,32 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn trace_can_read_when_bulk_capacity_is_exhausted() {
+        let app = app();
+        let Some(slots) = app.bulk_slots.clone() else {
+            return;
+        };
+        let _held = slots
+            .clone()
+            .acquire_many_owned(slots.available_permits() as u32)
+            .await
+            .unwrap();
+        let copy = app.clone();
+        let blocked =
+            tokio::spawn(async move { copy.read(|_| Ok(Some(serde_json::json!(1)))).await });
+        wait_for(|| app.reads.status()["active"] == 1).await;
+        let result = timeout(
+            Duration::from_secs(2),
+            app.read_class(true, |_| Ok(Some(serde_json::json!(2)))),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_ok() && !blocked.is_finished());
+        drop(_held);
+        assert!(blocked.await.unwrap().is_ok());
     }
 
     fn read(app: App, value: &'static str) -> tokio::task::JoinHandle<Api> {
@@ -295,13 +322,13 @@ mod tests {
         wait_for(|| app.trace_queue.status()["pendingGroups"] == 1).await;
         let second = read(app.clone(), "unexpected");
         wait_for(|| app.trace_queue.status()["joined"] == 1).await;
-        assert_eq!(app.reads.status()["active"], 2);
+        assert_eq!(app.gate(true).status()["active"], 2);
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
         drop(held);
         let response = second.await.unwrap().unwrap();
         assert_eq!(to_bytes(response.into_body(), 32).await.unwrap(), "shared");
-        wait_for(|| app.reads.status()["active"] == 0).await;
+        wait_for(|| app.gate(true).status()["active"] == 0).await;
         assert_eq!(app.trace_queue.status()["executions"], 1);
         let fresh = read(app.clone(), "fresh").await.unwrap().unwrap();
         assert_eq!(to_bytes(fresh.into_body(), 32).await.unwrap(), "fresh");
@@ -336,7 +363,7 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         drop(held);
-        wait_for(|| app.reads.status()["active"] == 0).await;
+        wait_for(|| app.gate(true).status()["active"] == 0).await;
         assert_eq!(app.trace_queue.status()["pendingGroups"], 0);
         assert_eq!(app.trace_queue.status()["executions"], 0);
     }

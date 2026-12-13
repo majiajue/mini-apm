@@ -1,6 +1,6 @@
 # mini-apm · Self-hosted APM and distributed tracing
 
-**English** · [简体中文](README.zh-CN.md) · [Quickstart](#quickstart) · [OpenTelemetry](#choose-a-collector) · [Benchmarks](#duckdb-query-benchmark)
+**English** · [简体中文](README.zh-CN.md) · [Quickstart](#quickstart) · [OpenTelemetry](#choose-a-collector) · [Log search](#application-log-search) · [Benchmarks](#duckdb-query-benchmark)
 
 mini-apm is an open-source application performance monitoring tool for **Java, Node.js and Python**. Follow a request across services, compare HTTP and SQL timings, and inspect the stack trace behind a 500. An embedded **DuckDB** database stores telemetry in the collector, so the local demo needs no separate database server.
 
@@ -44,9 +44,17 @@ Each trace should show three services and eight spans. Run `bash scripts/stop-al
 | --- | --- | --- |
 | Local demo | [Java collector on 7070](mini-apm/README.md#快速开始) | Distributed traces, exceptions, JVM metrics and processes |
 | Team pilot | [Rust collector on HTTPS 7072](docs/production-ingest.md#rust-collector-试点) | Tenant isolation, audit logs, slow SQL, infrastructure monitoring and alerts |
-| Existing OpenTelemetry SDK | [Optional HTTPS 4318 on the Rust collector](docs/production-ingest.md#otlphttp-接入) | OTLP/HTTP traces, correlated logs and metrics in Protobuf or JSON, with optional gzip |
+| Existing OpenTelemetry SDK | [Optional HTTPS 4318 on the Rust collector](docs/production-ingest.md#otlphttp-接入) | OTLP/HTTP traces, application logs and metrics in Protobuf or JSON, with optional gzip |
 
-Configure TLS and tenant credentials on the Rust collector and set `MINI_OTLP_PORT=4318`. Send OTLP/HTTP to `/v1/traces`, `/v1/logs` and `/v1/metrics` using the tenant's ingestion token. Log correlation requires a timestamp, trace ID and span ID. The collector accepts HTTP access records and application errors at ERROR or FATAL severity.
+Configure TLS and tenant credentials on the Rust collector and set `MINI_OTLP_PORT=4318`. Send OTLP/HTTP to `/v1/traces`, `/v1/logs` and `/v1/metrics` using the tenant's ingestion token.
+
+## Application log search
+
+Open `/#logs` on the Rust collector to search **TRACE through FATAL**, including startup messages and background jobs. Filter by service, instance, level and message. For Chinese logs, use dictionary segmentation, an incremental bigram index, all or any terms, and phrase exclusions.
+
+- **Collect** with OTLP/HTTP or [ship application logs](docs/production-ingest.md#从应用日志文件接入) from Logstash JSON Lines. Add `--format text` for plain text and multiline stack traces.
+- **Investigate** a message in **Context** to see nearby logs from the same instance. With both trace ID and span ID, jump to the matching call and inspect the request log and exception. You can also open related logs from a trace.
+- **Manage storage** in the embedded collector. Search hot DuckDB rows and hourly Parquet archives together, refresh partitions online and [configure automatic tiering and retention](docs/production-ingest.md#自动冷热分层与保留周期). **System & storage** shows usage, compression samples and archive progress.
 
 ## Connect your application
 
@@ -59,7 +67,7 @@ The console and the Rust sign-in page support English and Simplified Chinese. Us
 | Rank SQL by P95, filter by duration or failure and open the database span or its PostgreSQL or MySQL metrics | [SQL fingerprints in the Rust collector](docs/production-ingest.md#慢-sql-与链路定位) |
 | Alert on PostgreSQL and MySQL connection peaks or MySQL running threads, then inspect SQL during the incident | [Database alerts](mini-apm/deploy/infra/README.md#database-alerts) |
 | Separate connection wait time from SQL execution and open the request behind a timeout alert | [Optional HikariCP monitoring](docs/production-ingest.md#hikaricp-连接池监控) · Set `pointcut.hikari=true` in `agent.conf`, restart the app and open **Runtime metrics**. |
-| Send traces, correlated logs and metrics from an OpenTelemetry SDK using Protobuf or JSON, with optional gzip compression | [OTLP/HTTP ingestion](docs/production-ingest.md#otlphttp-接入) |
+| Send traces, application logs and metrics from an OpenTelemetry SDK using Protobuf or JSON, with optional gzip compression | [OTLP/HTTP ingestion](docs/production-ingest.md#otlphttp-接入) |
 | Inspect JVM heap usage, thread counts, HTTP request counts and request duration histograms | [JVM and HTTP metrics](docs/production-ingest.md#从-java-上报-jvm-与-http-指标) |
 | Match a failed span to its Tomcat access log and redacted application error | [Tomcat access logs](docs/production-ingest.md#将-tomcat-请求日志接入-7072) · [Application error logs](docs/production-ingest.md#将应用-error-日志接入-7072) |
 | Deploy the Rust collector on port 7072 with HTTPS, tenant isolation and audit logging | [Rust collector deployment](docs/production-ingest.md#rust-collector-试点) |
@@ -103,6 +111,23 @@ The middleware uses the Python standard library. If you already use HTTPX, impor
 Set `MINI_COLLECTOR` and `MINI_SERVICE` per application. The HTTP probes share a default queue limit of 2 MiB per process. Check `agent.export.dropped.capacity` for discarded telemetry during an outage. Run `python3 scripts/check-async-probes.py --output "$(mktemp -d)/async"` with Node.js, Python 3.9+, FastAPI, Uvicorn and HTTPX available to verify propagation locally.
 
 ## DuckDB query benchmark
+
+### 10 million application logs with live writes and archiving
+
+A local Rust collector started with **10 million logs and 1 million traces**. For 10 minutes, 32 HTTPS clients searched rolling ten-hour windows while a separate client opened trace details. Two writers each sent 10 batches of 32 records per second, one for logs and one for spans. Three hourly partitions moved to Parquet during the run.
+
+| Measurement | Full run | During archiving |
+| --- | ---: | ---: |
+| Log batch write P95 / P99 | 30.62 / 593.53 ms | 65.73 / 115.17 ms |
+| Span batch write P95 / P99 | 31.73 / 594.23 ms | 80.85 / 115.09 ms |
+| Trace detail P95 | 3.38 ms | 38.04 ms |
+| Log search P95 | 58.21 ms | 175.66 ms |
+
+The collector served **862.66 log searches/s** with **457.39 MiB peak sampled RSS**. All 517,635 searches succeeded. The write queue peaked at six requests and drained without rejections or rollbacks. Hourly row counts and aggregate hashes matched across hot and archived data.
+
+Archive windows covered about eight seconds and 80 batches per stream. Write latency includes the time from scheduled submission through acknowledgement. Log search slowed during archival, and the slowest write commit took 3.11 seconds. These synthetic results depend on the workload and disk. [Reproduce the test](docs/production-ingest.md#固定速率滚动窗口) · [Compare the runs](docs/progress.md#466-批量写入长尾与归档提交停顿)
+
+### Trace lists and metrics
 
 We loaded **150,000 traces, 1.2 million spans and 207,360 metric points** into a local Rust collector. With writes running, 32 clients requested different time windows. No requests were coalesced in either run.
 

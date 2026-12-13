@@ -425,7 +425,9 @@ pub async fn enforce(
     };
     let path = request.uri().path();
     let method = request.method().clone();
-    let read = matches!(method, Method::GET | Method::HEAD);
+    // A read-only POST keeps search text out of URLs and audit route labels.
+    let read = matches!(method, Method::GET | Method::HEAD)
+        || (method == Method::POST && matches!(path, "/api/logs/search" | "/api/logs/context"));
     let ingest_path = path.starts_with("/v1/");
     let ingest = ingest_path && method == Method::POST;
     let login = path == "/auth/login" && method == Method::POST;
