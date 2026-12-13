@@ -142,6 +142,10 @@ These figures describe a single-machine loopback test. Hardware, query range and
 
 If you hit a slow query or an integration problem, [open an issue](https://github.com/majiajue/mini-apm/issues/new) with the version, environment, sanitized reproduction steps and expected result.
 
+## AIOps experiment
+
+[Replay the DuckDB latency experiment](docs/duckdb-ml-aiops.md) to compare fixed thresholds, load buckets and regression on synthetic minute windows. The [standalone fixture](mini-apm/scripts/fixtures/AiopsBaseline.java) runs with SQL alone or the optional `ml` extension. The collector does not load the extension or send model-based alerts.
+
 ## License and commercial support
 
 Original project code and documentation are available under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). You may self-host the software and use it commercially under those terms. If you modify the program and users interact with that version remotely over a network, section 13 requires you to offer those users access to its corresponding source. Third-party dependencies retain their respective licenses.

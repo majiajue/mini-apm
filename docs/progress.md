@@ -940,6 +940,14 @@
 - 中断恢复。执行 `bash logs/tier8/recover`，对中断的 `yield600` 原库与 WAL 做 SHA-256 后用 `cp -c` 克隆，在 `recovery-copy` 上执行 JDBC 恢复和检查点，再以只读方式重开。恢复出新增日志 97824 条，事件 ID 唯一且每批 32 条。新增链路 12228 条、Span 97824 条，每条链路 8 个不同 Span，原库与 WAL 的 SHA-256 均不变。中断时未留下逐批回执清单，未验证每条已应答记录都能恢复。
 - 后续优先对归档时搜索排队和执行时间分开采样，检查分片扫描对日志读连接的影响。仍需跟踪启动后首次慢提交，扩大真实日志分布和多租户样本，验证更长时间与跨整点负载。
 
+### 4.67 日志中心提交与 DuckDB-ML 离线验证
+
+2026-12-13。日志中心、分层、压测和中英文 README 已在本地提交 `e8b79bc`。重新运行 `cargo fmt --check`、离线 release Clippy 和测试，61 项通过。使用 `bash scripts/package-rust.sh` 重新打包后，`cmp` 确认二进制与 4.66 的 v3 相同。重新运行 `check-application-logs.py`、`check-log-tiers.py`、`check-log-lifecycle.py` 均通过。
+
+- **设计与代码**。新增[选型与回放记录](duckdb-ml-aiops.md)，在 `scripts/fixtures/` 下增加 `AiopsBaseline.java` 与 `AiopsRegistryCheck.java`。仅内存合成数据，未改收集端依赖、接口、部署或告警。
+- **验证**。从主工程执行文档中的 `javac --release 17` 和 `java -Xmx64m` 命令，另以 `/usr/bin/time -l` 运行五对独立进程。手动下载方式签名检查失败，保留校验并改用 `INSTALL ml FROM community`，在两个全新试验缓存验证 DuckDB 2.0.1 加载 ml v0.2.3，复用缓存可运行。两种负载下原生分桶均检出 36 个异常分钟，分别误报 6 和 12 分钟。二次回归均检出 35 个，分别误报 11 和 9 分钟。
+- **隔离与未完成项**。JDBC 两次新进程复测初始模型数均为 0，进程内第二个独立库能用第一个库的模型。以本次打包的 DuckDB 动态库通过 C 接口复测得到相同结果。下一步使用单租户脱敏聚合快照验证误报率、检测时延和联合资源开销。未做生产数据回放或在线告警端到端验收。
+
 ## 5. M9 已确定的边界
 
 - 默认由 Collector 内嵌 DuckDB，文件为 `mini-apm/data/mini-apm.duckdb`。显式配置 Quack 时启动独立 DuckDB 存储进程。

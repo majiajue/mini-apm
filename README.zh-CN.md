@@ -97,6 +97,10 @@ curl http://127.0.0.1:8084/api/py    # Python → 订单 → 库存
 
 遇到接入问题或慢查询，欢迎[提交 Issue](https://github.com/majiajue/mini-apm/issues/new)，附上运行环境、版本、脱敏后的复现步骤和预期结果。
 
+## AIOps 实验
+
+[DuckDB 延迟异常检测实验](docs/duckdb-ml-aiops.md)用分钟级合成数据对比固定阈值、按负载分桶和回归模型。[独立示例](mini-apm/scripts/fixtures/AiopsBaseline.java)默认只用 SQL，可选加载 `ml` 扩展。收集端不加载该扩展，也未开启模型告警。
+
 ## 开源与商业授权
 
 项目原创代码和文档按 [GNU AGPL v3.0](LICENSE)（`AGPL-3.0-only`）发布，允许按该许可证自部署及商用。修改后通过网络向用户提供服务时，适用 AGPL 第 13 节的对应源码提供要求。第三方依赖各自适用其许可证。
