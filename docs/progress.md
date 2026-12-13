@@ -710,6 +710,12 @@
 - 在导出目录运行 `bash scripts/start-all.sh`。首次启动会话结束后演示进程退出，独立会话重启通过。`curl -i 'http://127.0.0.1:8081/api/orders/1?fail=true'` 返回 500，Span 与异常栈中的 IllegalStateException 符合预期。8083 的 /api/node 和 8084 的 /api/py 分别经订单和库存服务，各 8 个 Span，父子、时序和 JDBC 归属通过。Playwright 检查中英文详情和窄屏链路列表。核对 PID 后用 `bash scripts/stop-all.sh` 关闭本轮五个演示进程。7072 和独立长测未重启。
 - 临时脚本校验 README 的本地文件、章节链接和图片，`git diff --cached --check` 及新增文本敏感信息检查通过。发布前 GitHub 流量接口汇总为 0 次页面浏览、22 次克隆、16 个独立克隆来源。后续需要另行核对访问与使用情况，克隆数不能代表用户数。
 
+### 4.56 GitHub 首页默认英文
+
+2026-12-13。根目录 `README.md` 展示英文正文和英文演示截图，顶部「简体中文」链接到 `README.zh-CN.md`，中文页可通过「English」返回。原 `README.en.md` 保留为旧链接入口。仅调整文档，未改变控制台、登录页及浏览器语言偏好。
+
+- 用 Python 检查三份 README 的相对链接、图片、章节锚点及双向语言导航，执行 `git diff --cached --check`。发布后需核对 GitHub 实际渲染的默认语言和切换链接。
+
 ## 5. M9 已确定的边界
 
 - 默认由 Collector 内嵌 DuckDB，文件为 `mini-apm/data/mini-apm.duckdb`。显式配置 Quack 时启动独立 DuckDB 存储进程。

@@ -1,18 +1,16 @@
-# mini-apm · 自托管 APM 与分布式链路追踪
+# mini-apm · Self-hosted APM and distributed tracing
 
-**简体中文** · [English](README.en.md) · [本地演示](#本地演示) · [OpenTelemetry 接入](docs/production-ingest.md#otlphttp-接入) · [并发压测](#duckdb-并发查询实测)
+**English** · [简体中文](README.zh-CN.md) · [Quickstart](#quickstart) · [OpenTelemetry](#choose-a-collector) · [Benchmarks](#duckdb-query-benchmark)
 
-mini-apm 是面向 **Java、Node.js 和 Python** 的开源应用性能监控工具。一次请求经过多个服务时，可以在同一条时间轴上看清 HTTP 和 SQL 各耗时多久。数据默认写入收集端内嵌的 **DuckDB**，本地演示无需单独部署数据库。
+mini-apm is an open-source application performance monitoring tool for **Java, Node.js and Python**. Follow a request across services, compare HTTP and SQL timings, and inspect the stack trace behind a 500. An embedded **DuckDB** database stores telemetry in the collector, so the local demo needs no separate database server.
 
-[Self-hosted APM for Java, Node.js and Python](README.en.md) with distributed tracing, log correlation and OpenTelemetry metrics. The Rust collector accepts OTLP/HTTP and stores telemetry in DuckDB.
+![A Node.js request calls two Spring Boot services. Eight spans show HTTP and JDBC timings in the trace waterfall.](docs/images/distributed-trace-en.png)
 
-![Node.js 调用 Spring Boot 订单和库存服务，时间轴展示 3 个服务、8 个 Span 的 HTTP 和 JDBC 耗时](docs/images/distributed-trace-zh.png)
+This demo request took **26.9 ms**. The order service spent **21.6 ms** calling inventory. The two JDBC operations inside inventory took 436 μs and 1.08 ms. That leaves most of the inventory request outside those queries, a useful place to investigate next.
 
-上图是一次真实演示请求。总耗时 **26.9 ms**，其中调用库存服务用了 **21.6 ms**。展开库存服务可以看到两次 JDBC 调用，分别耗时 436 μs 和 1.08 ms。排查这次延迟，可以先看库存服务内 SQL 以外的处理。
+## Quickstart
 
-## 本地演示
-
-准备 Bash、JDK 17+、Maven 和 curl。构建脚本离线运行，需要本地 Maven 仓库已缓存项目依赖和插件。跨语言示例可选装 Node.js 或 Python 3。请在隔离的开发环境运行，确保 7070 和 8081–8084 端口空闲，停止脚本按端口结束进程。
+Use Bash, JDK 17+, Maven and curl. The build runs offline and requires the project dependencies and Maven plugins in your local cache. Node.js and Python 3 are optional for the cross-language examples. Use an isolated development machine with ports 7070 and 8081–8084 free. The stop script terminates listeners on those ports.
 
 ```bash
 git clone https://github.com/majiajue/mini-apm.git
@@ -22,60 +20,105 @@ bash scripts/start-all.sh
 curl -i 'http://127.0.0.1:8081/api/orders/1?fail=true'
 ```
 
-**预期返回 HTTP 500。** 等待几秒让探针上报，打开[本地调用链列表](http://127.0.0.1:7070/#traces)，选择 `demo-order` 的失败请求，在「错误」中查看 `IllegalStateException`。这次请求完成了订单查询，随后抛出异常，尚未调用库存服务。
+**Expect HTTP 500.** Allow a few seconds for export. Open [Traces in the local console](http://127.0.0.1:7070/?lang=en#traces), select the failed `demo-order` request and open **Error**. The order service completed its SQL query and threw an `IllegalStateException` before calling inventory.
 
 <details>
-<summary>查看 Spring Boot 异常堆栈截图</summary>
+<summary>View the Spring Boot stack trace</summary>
 
-![订单请求返回 HTTP 500，调用树显示已执行的 SQL，右侧显示 ServletException 及其原因](docs/images/spring-boot-error-zh.png)
+![HTTP 500 in the order service with the completed SQL call, ServletException and underlying cause](docs/images/spring-boot-error-en.png)
 
 </details>
 
+To reproduce the waterfall above, run the Node.js example. The Python demo follows the same route through the two Java services.
+
 ```bash
-curl http://127.0.0.1:8083/api/node  # Node.js → 订单 → 库存
-curl http://127.0.0.1:8084/api/py    # Python → 订单 → 库存
+curl http://127.0.0.1:8083/api/node
+curl http://127.0.0.1:8084/api/py
 ```
 
-在列表中打开任一成功请求，查看 3 个服务和 8 个 Span。体验结束后在同一目录执行 `bash scripts/stop-all.sh`。[构建、自测与探针配置](mini-apm/README.md)
+Each trace should show three services and eight spans. Run `bash scripts/stop-all.sh` in the same directory when finished.
 
-## 选择收集端
+## Choose a collector
 
-| 使用场景 | 入口 | 可查看的内容 |
+| Use case | Endpoint | What to expect |
 | --- | --- | --- |
-| 本地运行示例 | [Java Collector · 7070](mini-apm/README.md#快速开始) | 调用链、异常堆栈、JVM 指标、进程 |
-| 在团队环境试用 | [Rust Collector · HTTPS 7072](docs/production-ingest.md#rust-collector-试点) | 租户隔离、访问审计、慢 SQL、基础设施与告警 |
-| 已有 OpenTelemetry SDK | [Rust Collector · 可选 HTTPS 4318](docs/production-ingest.md#otlphttp-接入) | OTLP/HTTP 链路、关联日志、指标，支持 Protobuf、JSON 和 gzip |
+| Local demo | [Java collector on 7070](mini-apm/README.md#快速开始) | Distributed traces, exceptions, JVM metrics and processes |
+| Team pilot | [Rust collector on HTTPS 7072](docs/production-ingest.md#rust-collector-试点) | Tenant isolation, audit logs, slow SQL, infrastructure monitoring and alerts |
+| Existing OpenTelemetry SDK | [Optional HTTPS 4318 on the Rust collector](docs/production-ingest.md#otlphttp-接入) | OTLP/HTTP traces, correlated logs and metrics in Protobuf or JSON, with optional gzip |
 
-要在 7072 的链路详情中同时看到请求日志和应用 ERROR，先接入 [Tomcat 访问日志](docs/production-ingest.md#将-tomcat-请求日志接入-7072)和[应用错误日志](docs/production-ingest.md#将应用-error-日志接入-7072)。收集端按 Trace ID 和 Span ID 关联。OTLP 日志同样需要关联标识和时间戳。
+Configure TLS and tenant credentials on the Rust collector and set `MINI_OTLP_PORT=4318`. Send OTLP/HTTP to `/v1/traces`, `/v1/logs` and `/v1/metrics` using the tenant's ingestion token. Log correlation requires a timestamp, trace ID and span ID. The collector accepts HTTP access records and application errors at ERROR or FATAL severity.
 
-## 从故障找到对应的指标
+## Connect your application
 
-| 排查问题 | 接入与操作 |
+The console and the Rust sign-in page support English and Simplified Chinese. Use the language selector to switch, or open `/?lang=en#traces` on your collector to share an English view. The following guides are in Simplified Chinese.
+
+| Task | Guide |
 | --- | --- |
-| Node.js Fetch 或 FastAPI 调用下游后，链路在哪里断开？ | [Fetch、ASGI 和 HTTPX](docs/production-ingest.md#nodejs-fetch-与-python-asgi) |
-| 接口变慢时，时间花在等连接还是执行 SQL？ | [HikariCP 连接池](docs/production-ingest.md#hikaricp-连接池监控) · [慢 SQL 指纹与 P95](docs/production-ingest.md#慢-sql-与链路定位) · [MySQL 和 PostgreSQL 告警](mini-apm/deploy/infra/README.md#database-alerts) |
-| 应用的堆内存、线程数和请求延迟是否同时升高？ | [JVM 与 HTTP 指标](docs/production-ingest.md#从-java-上报-jvm-与-http-指标) · [Linux 进程关联](mini-apm/deploy/infra/README.md#linux-process-metrics) |
-| 哪台主机或哪个 Kubernetes Pod 处理了这次请求？ | [主机、Pod 和 NGINX 采集配置](mini-apm/deploy/infra/README.md) · [磁盘和网络 I/O](mini-apm/deploy/infra/README.md#host-io) · [采集源状态](mini-apm/deploy/infra/README.md#host-data-sources) |
-| Kafka 消费积压、Redis 命中率下降，还是监控数据停报？ | [Kafka 消费组](mini-apm/deploy/infra/README.md#kafka-consumer-lag) · [Redis 告警](mini-apm/deploy/infra/README.md#redis-alerts) · [停报检测](mini-apm/deploy/infra/README.md#missing-metrics) |
-| 告警应该通知谁，维护窗口怎么处理？ | [分流与静默](mini-apm/deploy/infra/README.md#alert-routing-and-silences) · [值班排班](mini-apm/deploy/infra/README.md#on-call-rotations) · [未确认告警升级](mini-apm/deploy/infra/README.md#escalation-for-unacknowledged-alerts) |
+| Trace Spring Boot HTTP and JDBC calls or propagate trace context from Node.js and Python to Java | [Agents and demo services](mini-apm/README.md#快速开始) |
+| Trace native Node.js Fetch, ASGI applications and HTTPX async requests | [Setup and verification](docs/production-ingest.md#nodejs-fetch-与-python-asgi) |
+| Rank SQL by P95, filter by duration or failure and open the database span or its PostgreSQL or MySQL metrics | [SQL fingerprints in the Rust collector](docs/production-ingest.md#慢-sql-与链路定位) |
+| Alert on PostgreSQL and MySQL connection peaks or MySQL running threads, then inspect SQL during the incident | [Database alerts](mini-apm/deploy/infra/README.md#database-alerts) |
+| Separate connection wait time from SQL execution and open the request behind a timeout alert | [Optional HikariCP monitoring](docs/production-ingest.md#hikaricp-连接池监控) · Set `pointcut.hikari=true` in `agent.conf`, restart the app and open **Runtime metrics**. |
+| Send traces, correlated logs and metrics from an OpenTelemetry SDK using Protobuf or JSON, with optional gzip compression | [OTLP/HTTP ingestion](docs/production-ingest.md#otlphttp-接入) |
+| Inspect JVM heap usage, thread counts, HTTP request counts and request duration histograms | [JVM and HTTP metrics](docs/production-ingest.md#从-java-上报-jvm-与-http-指标) |
+| Match a failed span to its Tomcat access log and redacted application error | [Tomcat access logs](docs/production-ingest.md#将-tomcat-请求日志接入-7072) · [Application error logs](docs/production-ingest.md#将应用-error-日志接入-7072) |
+| Deploy the Rust collector on port 7072 with HTTPS, tenant isolation and audit logging | [Rust collector deployment](docs/production-ingest.md#rust-collector-试点) |
+| Measure P95 latency and peak collector memory while clients query DuckDB and events continue to arrive | [Concurrent query benchmark](docs/production-ingest.md#大数据量查询压测) |
 
-## DuckDB 并发查询实测
+For architecture and API details, see the [design document](docs/design.md). Dataset sizes, test conditions and measured results are in the [validation log](docs/progress.md).
 
-在本机 Rust Collector 中装载 **15 万条链路、120 万个 Span 和 207,360 个指标点**。32 个客户端在持续写入事件时查询不同时间窗。两轮均未合并相同请求。
+To link SQL calls to database metrics, match the agent alias to the collector’s `MINI_INSTANCE`. For example, set `jdbc.target.orders-db=jdbc:postgresql://pg.internal:5432/orders` in `agent.conf` and use `MINI_INSTANCE=orders-db` for the PostgreSQL receiver. OTLP clients can set `mini_apm.db.instance` on the database span. Open **DB metrics** on a call to see five minutes on either side of it. From a PostgreSQL or MySQL chart, choose **Related SQL** to rank statements for the displayed instance and time window, filter by application service and open a trace.
 
-| 指标 | 第一次 | 第二次 |
+Open **Infrastructure** to find monitored hosts, Kubernetes nodes and pods, Kafka, Redis, PostgreSQL, MySQL and NGINX instances. Select a target to inspect its metric history. [OpenTelemetry Collector profiles and Kubernetes DaemonSet](mini-apm/deploy/infra/README.md)
+
+On Linux, [enable process sampling](mini-apm/deploy/infra/README.md#linux-process-metrics) to see CPU, resident memory, threads and open files for a Java, Node.js or Python instance. Open **Processes** on a host to jump to traces in the same time range.
+
+Select a host and open **Disk I/O** or **Network** to see throughput, IOPS, mean operation time, errors and packet drops. [Set a device alert and inspect its triggering window](mini-apm/deploy/infra/README.md#host-io).
+
+Open a host's **Data sources** tab to see when the host receiver and Linux process sampler last reported. [Monitor each source separately](mini-apm/deploy/infra/README.md#host-data-sources) so a working sampler cannot hide a gap in host metrics.
+
+Use **Infrastructure → Missing data alert** to watch a specific host, Kubernetes instance or middleware target for a gap in OTLP metrics. [Setup and verification](mini-apm/deploy/infra/README.md#missing-metrics)
+
+Open **Infrastructure → Kafka** to search by consumer group or topic. Check partition coverage, inspect lag trends and open the exact group from an alert. Use **Group missing data alert** to detect when one group stops reporting complete samples for a topic. [Kafka setup and verification](mini-apm/deploy/infra/README.md#kafka-consumer-lag)
+
+The Rust collector evaluates cache hit rate and evictions per Redis instance. Open an alert to inspect its original time window and follow explicitly tagged client spans. [Redis alerts and optional HTTPS webhooks](mini-apm/deploy/infra/README.md#redis-alerts)
+
+Route alerts by service, instance, rule, metric or severity. Use [escalation rules](mini-apm/deploy/infra/README.md#escalation-for-unacknowledged-alerts) to notify backup responders when an alert remains unacknowledged. [Preview weekly on-call rotations](mini-apm/deploy/infra/README.md#on-call-rotations) and arrange temporary shift coverage. Schedule maintenance in **Alerts → Silences** and inspect local webhook delivery attempts. [Routing and silences](mini-apm/deploy/infra/README.md#alert-routing-and-silences)
+
+## Node.js Fetch and Python ASGI
+
+From `mini-apm/`, start your Node.js service with `MINI_SERVICE=gateway node -r "$PWD/node-agent/mininode.js" /path/to/server.js`. The probe tracks HTTP(S) calls through native global Fetch until response headers arrive. It leaves the body stream for your application.
+
+For FastAPI and other ASGI 3 applications, add `$PWD/python-agent` to `PYTHONPATH` and wrap the outermost application so the probe sees the response sent by the framework's error handler.
+
+```python
+from mini_python.asgi import TraceMiddleware
+from my_service import app as application
+
+app = TraceMiddleware(application)
+```
+
+The middleware uses the Python standard library. If you already use HTTPX, import `AsyncHTTPTransport` from `mini_python.httpx` and pass `transport=AsyncHTTPTransport()` when creating your `httpx.AsyncClient`. Carry over your proxy, connection limits and TLS settings to the transport. Each traced call sends its own exit span ID downstream.
+
+Set `MINI_COLLECTOR` and `MINI_SERVICE` per application. The HTTP probes share a default queue limit of 2 MiB per process. Check `agent.export.dropped.capacity` for discarded telemetry during an outage. Run `python3 scripts/check-async-probes.py --output "$(mktemp -d)/async"` with Node.js, Python 3.9+, FastAPI, Uvicorn and HTTPX available to verify propagation locally.
+
+## DuckDB query benchmark
+
+We loaded **150,000 traces, 1.2 million spans and 207,360 metric points** into a local Rust collector. With writes running, 32 clients requested different time windows. No requests were coalesced in either run.
+
+| Measurement | Run 1 | Run 2 |
 | --- | ---: | ---: |
-| 链路列表、详情和 1 小时指标混合查询 | 219.01 次/秒 | 218.65 次/秒 |
-| 链路列表 P95 | 156.77 ms | 153.79 ms |
-| 单独查询 24 小时指标 P95 | 1.55 s | 1.57 s |
-| 收集端 RSS 采样峰值 | 599.80 MiB | 659.48 MiB |
+| Mixed trace lists, trace details and one-hour metrics | 219.01 queries/s | 218.65 queries/s |
+| Trace list P95 | 156.77 ms | 153.79 ms |
+| Separate 24-hour metrics query P95 | 1.55 s | 1.57 s |
+| Peak sampled collector RSS | 599.80 MiB | 659.48 MiB |
 
-以上是单机回环测试，生产容量取决于硬件、并发和查询范围。[复现压测](docs/production-ingest.md#大数据量查询压测) · [验收记录](docs/progress.md#454-滑动时间窗查询离线部署与长测中断核验) · [探针与收集端内存隔离](docs/agent-collector-memory.md) · [架构设计](docs/design.md) · [与 Apache SkyWalking 的功能对比](docs/commercial-roadmap.md#apache-skywalking-1110-专项对比)
+These figures describe a single-machine loopback test. Hardware, query range and concurrency all affect capacity. [Reproduce the benchmark](docs/production-ingest.md#大数据量查询压测) · [Test results](docs/progress.md#454-滑动时间窗查询离线部署与长测中断核验) · [Agent and collector memory limits](docs/agent-collector-memory.md) · [Feature comparison with Apache SkyWalking](docs/commercial-roadmap.md#apache-skywalking-1110-专项对比)
 
-遇到接入问题或慢查询，欢迎[提交 Issue](https://github.com/majiajue/mini-apm/issues/new)，附上运行环境、版本、脱敏后的复现步骤和预期结果。
+If you hit a slow query or an integration problem, [open an issue](https://github.com/majiajue/mini-apm/issues/new) with the version, environment, sanitized reproduction steps and expected result.
 
-## 开源与商业授权
+## License and commercial support
 
-项目原创代码和文档按 [GNU AGPL v3.0](LICENSE)（`AGPL-3.0-only`）发布，允许按该许可证自部署及商用。修改后通过网络向用户提供服务时，适用 AGPL 第 13 节的对应源码提供要求。第三方依赖各自适用其许可证。
+Original project code and documentation are available under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). You may self-host the software and use it commercially under those terms. If you modify the program and users interact with that version remotely over a network, section 13 requires you to offer those users access to its corresponding source. Third-party dependencies retain their respective licenses.
 
-维护者可提供付费托管、企业部署与支持。需要以单独条款使用项目的企业，可与[维护者](https://github.com/majiajue)洽谈商业授权。单独授权仅涵盖维护者持有版权或获准再授权的部分。
+For paid hosting, enterprise deployment, support or separate commercial licensing terms, contact the [maintainer](https://github.com/majiajue). Separate licensing covers the portions the maintainer owns or has permission to relicense.
