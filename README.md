@@ -142,7 +142,9 @@ These figures describe a single-machine loopback test. Hardware, query range and
 
 If you hit a slow query or an integration problem, [open an issue](https://github.com/majiajue/mini-apm/issues/new) with the version, environment, sanitized reproduction steps and expected result.
 
-## AIOps experiment
+## Detect latency and error spikes
+
+Open **Anomalies** on the Rust collector with embedded DuckDB. Select a service to compare its P95 latency and error rate with minutes at similar traffic levels. The daily baseline uses matching minutes from the last three days and falls back to the previous hour. Inspect a minute to rank possible causes by instance and SQL fingerprint, then open a sample trace or its logs. Adaptive alerts wait for confirmation of smaller changes and two normal minutes before recovery. The view uses SQL on existing traces and needs no model server. [Detection rules and replay guide](docs/production-ingest.md#adaptive-alerts)
 
 [Replay the DuckDB latency experiment](docs/duckdb-ml-aiops.md) to compare fixed thresholds, load buckets and regression on synthetic minute windows. The [standalone fixture](mini-apm/scripts/fixtures/AiopsBaseline.java) runs with SQL alone or the optional `ml` extension. The collector does not load the extension or send model-based alerts.
 

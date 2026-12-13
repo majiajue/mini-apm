@@ -1,3 +1,4 @@
+use crate::anomalies;
 use crate::db::{Db, int, text};
 use crate::{database_alerts, host_sources, kafka, redis};
 use anyhow::{Context, Result, ensure};
@@ -11,6 +12,8 @@ const RULE_SELECT: &str = r#"
     FROM alert_rules
 "#;
 const METRICS: &[&str] = &[
+    anomalies::LATENCY,
+    anomalies::ERRORS,
     "error_rate",
     "p95_ms",
     "p99_ms",
@@ -298,6 +301,10 @@ pub struct Rule {
 }
 
 impl Rule {
+    pub fn adaptive(&self) -> bool {
+        matches!(self.metric.as_str(), anomalies::LATENCY | anomalies::ERRORS)
+    }
+
     pub fn parse(body: &Value) -> Result<Self> {
         let get = |k| body[k].as_str().unwrap_or("").trim();
         let name = get("name");
@@ -326,6 +333,15 @@ impl Rule {
             );
         }
         let op = get("operator");
+        if matches!(metric, anomalies::LATENCY | anomalies::ERRORS) {
+            ensure!(
+                anomalies::valid_service(service)
+                    && op == ">"
+                    && threshold == 0.0
+                    && body["windowMinutes"].as_i64() == Some(1),
+                "adaptive rule needs one service, one minute, operator > and threshold 0"
+            );
+        }
         let instance = get("instance");
         if metric == kafka::LAG {
             ensure!(
@@ -572,6 +588,10 @@ fn evaluate_missing(db: Db<'_>, now: i64) -> Result<usize> {
 }
 
 pub fn evaluate(db: Db<'_>) -> Result<Value> {
+    evaluate_at(db, crate::now())
+}
+
+fn evaluate_at(db: Db<'_>, now: i64) -> Result<Value> {
     let rules = db.json(
         &format!(
             "{RULE_SELECT} WHERE enabled AND NOT starts_with(metric,'host_') AND NOT starts_with(metric,'db_') AND metric NOT IN ('infra_missing','infra_host_missing','infra_process_missing','kafka_lag','kafka_missing') ORDER BY window_minutes,id"
@@ -579,9 +599,9 @@ pub fn evaluate(db: Db<'_>) -> Result<Value> {
         &[],
     )?;
     // Reuse a single aggregate for Redis rules with the same window.
+    let mut baselines = std::collections::HashMap::new();
     let mut redis_window = None;
     let mut redis_values = Vec::new();
-    let now = crate::now();
     let mut triggered = evaluate_missing(db, now)?
         + kafka::evaluate(db, now)?
         + kafka::evaluate_missing(db, now)?
@@ -591,8 +611,31 @@ pub fn evaluate(db: Db<'_>) -> Result<Value> {
         let rule = Rule::parse(&rule)?;
         let from = now - rule.minutes * 60_000;
         let regular;
-        let (values, field) = if matches!(rule.metric.as_str(), redis::HIT_RATE | redis::EVICTIONS)
-        {
+        let (values, field) = if rule.adaptive() {
+            if db.remote {
+                continue;
+            }
+            let point = match baselines.entry(rule.service.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(anomalies::latest(db, &rule.service, now)?)
+                }
+            };
+            let (actual, limit, action) = if rule.metric == anomalies::LATENCY {
+                ("latencyMs", "upperMs", "latencyAction")
+            } else {
+                ("errorRate", "upperRate", "errorAction")
+            };
+            // The SQL window counts distinct completed minutes, not scheduler ticks.
+            if point[action] == "hold" {
+                continue;
+            }
+            let Some(upper) = point[limit].as_f64() else {
+                continue;
+            };
+            regular = vec![json!({"service":rule.service,"actual":point[actual],"upper":upper})];
+            (&regular, "actual")
+        } else if matches!(rule.metric.as_str(), redis::HIT_RATE | redis::EVICTIONS) {
             if redis_window != Some(from) {
                 redis_values = redis::measurements(db, from, now)?;
                 redis_window = Some(from);
@@ -622,7 +665,7 @@ pub fn evaluate(db: Db<'_>) -> Result<Value> {
                 instance
             };
             let is_open = open.contains(&(service, instance));
-            let threshold = rule.threshold;
+            let threshold = value["upper"].as_f64().unwrap_or(rule.threshold);
             let matches = match rule.op.as_str() {
                 ">=" => actual >= threshold,
                 "<" => actual < threshold,
@@ -631,15 +674,22 @@ pub fn evaluate(db: Db<'_>) -> Result<Value> {
             };
             if matches && !is_open {
                 let unit = match rule.metric.as_str() {
-                    "error_rate" | redis::HIT_RATE => "%",
+                    "error_rate" | anomalies::ERRORS | redis::HIT_RATE => "%",
                     "deadlock_threads" => " 线程",
-                    "p95_ms" | "p99_ms" => " ms",
+                    "p95_ms" | "p99_ms" | anomalies::LATENCY => " ms",
                     _ => " 次",
                 };
-                let msg = format!(
-                    "{target} 在最近 {} 分钟内 {} = {actual:.2}{unit}（阈值 {} {threshold:.2}{unit}）",
-                    rule.minutes, rule.metric, rule.op
-                );
+                let msg = if rule.adaptive() {
+                    format!(
+                        "{target} 上一完整分钟 {} = {actual:.2}{unit}，动态上限 {threshold:.2}{unit}",
+                        rule.metric
+                    )
+                } else {
+                    format!(
+                        "{target} 在最近 {} 分钟内 {} = {actual:.2}{unit}（阈值 {} {threshold:.2}{unit}）",
+                        rule.minutes, rule.metric, rule.op
+                    )
+                };
                 db.update(r#"
                     INSERT INTO alert_events (id,rule_id,rule_name,service,metric,actual_value,threshold,severity,
                       status,message,triggered_at_ms,window_minutes,instance) VALUES ('evt-'||left(uuid()::VARCHAR,10),?,?,?,?,?,?,?,'firing',?,?,?,nullif(?,''))
@@ -711,6 +761,51 @@ fn measurements(db: Db<'_>, rule: &Rule, from: i64, now: i64) -> Result<Vec<Valu
 mod tests {
     use super::*;
     use duckdb::Connection;
+
+    #[test]
+    fn adaptive_events_require_a_scored_minute_to_recover() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let db = Db {
+            conn: &conn,
+            remote: false,
+        };
+        db.initialize()?;
+        db.exec("UPDATE alert_rules SET enabled=false")?;
+        for metric in [anomalies::LATENCY, anomalies::ERRORS] {
+            let rule = Rule::parse(&json!({"name":metric,"metric":metric,"service":"one",
+                "operator":">","threshold":0,"windowMinutes":1,"severity":"warning","enabled":true}))?;
+            upsert(db, rule)?;
+        }
+        db.exec("INSERT INTO traces SELECT i::VARCHAR,'one','app','root','get',(180+i//40)*60000000::BIGINT,
+            IF(i>=760,300000,100000),i>=760,1,0 FROM range(800) t(i)")?;
+        let minute = anomalies::MINUTE;
+        assert_eq!(evaluate_at(db, 200 * minute)?["triggered"], 2);
+        assert_eq!(evaluate_at(db, 200 * minute + 1000)?["triggered"], 0);
+        evaluate_at(db, 201 * minute)?;
+        assert_eq!(
+            db.strings("SELECT status FROM alert_events WHERE threshold>0", &[])?,
+            ["firing", "firing"]
+        );
+        db.exec(
+            "INSERT INTO traces SELECT i::VARCHAR,'one','app','root','get',201*60000000::BIGINT,
+            100000,false,1,0 FROM range(800,840) t(i)",
+        )?;
+        evaluate_at(db, 202 * minute)?;
+        assert_eq!(
+            db.strings("SELECT status FROM alert_events", &[])?,
+            ["firing", "firing"]
+        );
+        db.exec(
+            "INSERT INTO traces SELECT i::VARCHAR,'one','app','root','get',202*60000000::BIGINT,
+            100000,false,1,0 FROM range(840,880) t(i)",
+        )?;
+        evaluate_at(db, 203 * minute)?;
+        assert_eq!(
+            db.strings("SELECT status FROM alert_events", &[])?,
+            ["resolved", "resolved"]
+        );
+        Ok(())
+    }
 
     #[test]
     fn hikari_events_split_services_with_same_instance_and_keep_missing_open() -> Result<()> {

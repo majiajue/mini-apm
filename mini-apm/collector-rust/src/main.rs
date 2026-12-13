@@ -1,6 +1,7 @@
 mod alert_queue;
 mod alerts;
 mod analytics;
+mod anomalies;
 mod audit;
 mod auth;
 mod database_alerts;
@@ -480,15 +481,21 @@ async fn main() -> Result<()> {
         audit,
         collectors,
     });
-    static UI: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        include_str!("../../collector/src/main/resources/www/index.html").replacen(
-            "<html ",
-            "<html data-log-search ",
-            1,
-        )
-    });
+    static UI: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let ui = UI
+        .get_or_init(|| {
+            let attrs = if backend.remote() {
+                "<html data-log-search "
+            } else {
+                "<html data-log-search data-adaptive "
+            };
+            include_str!("../../collector/src/main/resources/www/index.html")
+                .replacen("<html ", attrs, 1)
+        })
+        .as_str();
     let routes = Router::new()
-        .route("/", get(|| async { Html(UI.as_str()) }))
+        .route("/", get(move || async move { Html(ui) }))
+        .route("/api/anomalies", get(anomaly_report))
         .route("/auth/login", post(|| async { StatusCode::NOT_FOUND }))
         .route("/auth/logout", post(|| async { StatusCode::NOT_FOUND }))
         .route("/v1/{kind}", post(intake))
@@ -939,6 +946,24 @@ async fn topology(Extension(app): Extension<App>, Query(q): Query<queries::Query
     app.read(move |db| analytics::topology(db, from, to).map(Some))
         .await
 }
+async fn anomaly_report(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
+    if app.backend.remote() {
+        return Err(ApiError::Bad("requires embedded DuckDB".into()));
+    }
+    let service = queries::option(&q, "service")
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let end = anomalies::window(&service, queries::number(&q, "endMs").map_err(bad)?, now())
+        .map_err(bad)?;
+    if queries::option(&q, "view") == Some("evidence") {
+        return app
+            .read(move |db| anomalies::evidence(db, &service, end).map(Some))
+            .await;
+    }
+    app.read(move |db| anomalies::report(db, &service, end).map(Some))
+        .await
+}
 async fn alerts_list(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     let limit = queries::limit(&q, 100, 1, 500).map_err(bad)?;
     if queries::option(&q, "view") == Some("badge") {
@@ -1035,6 +1060,9 @@ async fn rule(Extension(app): Extension<App>, body: Body) -> Api {
     let bytes = to_bytes(body, 65_536).await.map_err(|_| ApiError::Limit)?;
     let body = serde_json::from_slice(&bytes).map_err(|_| ApiError::Bad("invalid rule".into()))?;
     let rule = alerts::Rule::parse(&body).map_err(bad)?;
+    if app.backend.remote() && rule.adaptive() {
+        return Err(ApiError::Bad("requires embedded DuckDB".into()));
+    }
     Ok(Json(
         app.writer
             .alert(move |db| alerts::upsert(db, rule))

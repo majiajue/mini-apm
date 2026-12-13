@@ -569,6 +569,47 @@ html:not([data-log-search]) [data-nav="logs"] { display:none; }
   .tier-line {gap:4px 8px}
   #sys-tiers .card-head {padding:12px}
 }
+html:not([data-adaptive]) [data-nav="anomalies"] {display:none}
+#ad-form,#anomalies-page .card-head {flex-wrap:wrap;gap:10px}
+#ad-form input,#ad-filter {min-height:40px;max-width:100%}
+#ad-note {margin:12px 0;font-size:13px;color:#475467}
+.ad-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:16px 0}
+.ad-plot {padding:18px;min-width:0}
+.ad-line,.ad-legend,.ad-value,.ad-links {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ad-line {justify-content:space-between}
+.ad-value {margin:12px 0;font-size:13px;color:#475467}
+.ad-value strong {font-size:25px;line-height:32px;color:var(--text)}
+.ad-legend {font-size:12px;color:#475467}
+.ad-legend span:before {content:'';display:inline-block;width:15px;border-top:3px solid var(--primary);margin:0 5px 3px 0}
+.ad-legend span:nth-child(2):before {border-color:#087f8c;border-top-style:dashed}
+.ad-legend span:nth-child(3):before {border-color:#b35d05;border-top-style:dotted}
+.ad-plot svg {display:block;width:100%;margin:6px 0;overflow:visible;touch-action:pan-y}
+.ad-row {display:grid;width:100%;grid-template-columns:1.3fr .9fr 1fr 1fr 1.5fr 1.1fr;align-items:center;gap:10px;text-align:left;border:0;border-bottom:1px solid var(--border);background:white;padding:12px 18px;color:var(--text);font-variant-numeric:tabular-nums}
+.ad-row:hover,.ad-row[aria-pressed=true] {background:#eef2ff}
+.ad-row[aria-pressed=true] {box-shadow:inset 3px 0 var(--primary)}
+.ad-row small {display:block;color:#475467;font-size:12px}
+.ad-row .hot {font-weight:700;color:var(--error)}
+.ad-row .badge {justify-self:start;white-space:normal}
+#ad-evidence {padding:18px;scroll-margin-top:76px;overflow-wrap:anywhere}
+#ad-evidence .ad-links {padding:10px 0;border-bottom:1px solid var(--border)}
+.ad-cause {display:grid;grid-template-columns:minmax(0,1.4fr) 1.2fr 1fr auto;align-items:center;gap:12px;padding:14px 0;border-bottom:1px solid var(--border);font-size:13px}
+.ad-cause small {display:block;margin:2px 0}
+.ad-cause div:last-child {display:flex;flex-wrap:wrap;gap:12px}
+.ad-cause .trace-id {font-family:inherit}
+@media(max-width:1080px){
+  .ad-cause {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ad-cause div:first-child,.ad-cause div:last-child {grid-column:1/-1}
+}
+#ad-evidence h3 {margin:18px 0 4px}
+#ad-evidence .trace-id {overflow-wrap:anywhere}
+#anomalies-page .state {padding:24px}
+@media(max-width:1050px){.ad-grid{grid-template-columns:1fr}}
+@media(max-width:768px){
+ .ad-row {grid-template-columns:repeat(2,minmax(0,1fr));padding:12px;gap:6px}
+ #ad-form {width:100%} #ad-form input {min-width:0;flex:1}
+ .ad-plot {padding:12px} #ad-evidence {padding:12px}
+ #anomalies-page .pagination {flex-wrap:wrap;gap:8px}
+}
 </style>
 </head>
 <body>
@@ -581,6 +622,7 @@ html:not([data-log-search]) [data-nav="logs"] { display:none; }
     <button data-nav="logs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 5h16M4 10h8M4 15h5M4 20h6"/><circle cx="17" cy="16" r="4"/><path d="m20 19 2 2"/></svg>日志中心</button>
     <button data-nav="metrics"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 12 7 12 10 4 14 20 17 12 21 12"/></svg>运行时指标</button>
     <button data-nav="infrastructure"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M6 7h2m-2 10h2"/></svg>基础设施</button>
+    <button data-nav="anomalies"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M2 13h5l3-9 4 16 3-7h5"/><circle cx="19" cy="5" r="2"/></svg>智能异常</button>
     <button data-nav="alerts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0112 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10 21a2 2 0 004 0"/></svg>告警中心<span id="alert-badge" class="nav-badge hidden">0</span></button>
     <button data-nav="processes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><path d="M7 7h.01M7 17h.01"/></svg>进程</button>
     <button data-nav="system"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>系统与存储</button>
@@ -776,6 +818,21 @@ html:not([data-log-search]) [data-nav="logs"] { display:none; }
       </div></div>
       <div id="process-error-state" class="hidden"></div><div id="process-list" class="process-grid"></div>
     </section>
+    <section id="anomalies-page" class="hidden">
+      <div class="page-head"><div><h1>智能异常</h1><p class="muted">按相近流量对比延迟和错误率，逐分钟查看证据</p></div>
+        <form id="ad-form" class="btn-group"><input required maxlength="256" id="ad-service" list="ad-options" placeholder="选择或输入服务" aria-label="选择或输入服务"><datalist id="ad-options"></datalist><button class="btn primary">分析最新窗口</button></form></div>
+      <div class="hidden" id="ad-error" role="alert"></div>
+      <div id="ad-note" class="muted" role="status"></div>
+      <div id="ad-report" class="hidden">
+        <div id="ad-charts" class="ad-grid"></div>
+        <div class="card section-card">
+          <div class="card-head"><h2>分钟明细</h2><select id="ad-filter" aria-label="筛选分钟"><option value="all">全部分钟</option><option value="high">仅异常</option><option value="latencyHigh">延迟异常</option><option value="errorsHigh">错误率异常</option></select></div>
+          <div id="ad-list"></div>
+          <div class="pagination"><span id="ad-count" role="status"></span><div class="btn-group"><button class="btn small" id="ad-prev">上一页</button><button class="btn small" id="ad-next">下一页</button></div></div>
+        </div>
+        <section class="card section-card hidden" id="ad-evidence" tabindex="-1"></section>
+      </div>
+    </section>
     <section id="alerts-page" class="hidden">
       <div class="page-head"><div><h1>告警中心</h1><p class="muted">跟踪服务异常的触发、确认与恢复</p></div><div class="btn-group"><button id="silence-toggle" class="btn hidden" aria-controls="silence-panel" aria-expanded="false">通知静默</button><button id="alert-eval" class="btn">立即评估</button><button id="alert-new" class="btn primary">新建规则</button></div></div>
       <div id="alert-error-state" class="hidden"></div>
@@ -826,6 +883,7 @@ html:not([data-log-search]) [data-nav="logs"] { display:none; }
             <div class="field"><label for="watch-topic" id="watch-topic-label"></label><input id="watch-topic" aria-describedby="kafka-watch-hint" autocomplete="off" disabled></div>
             <p id="kafka-watch-hint" class="muted"></p>
           </div>
+          <span id="ad-rule-note" class="muted hidden"></span>
           <div class="field"><label for="rule-operator">条件</label><select id="rule-operator"><option value="&gt;">&gt;</option><option value="&gt;=">&gt;=</option><option value="&lt;">&lt;</option><option value="&lt;=">&lt;=</option></select></div>
           <div class="field"><label for="rule-threshold">阈值</label><input id="rule-threshold" type="number" min="0" step="any" required></div>
           <div class="field"><label for="rule-window">窗口 (分钟)</label><input id="rule-window" type="number" min="1" max="1440" value="5" required></div>
@@ -864,6 +922,9 @@ const language = [requestedLanguage, savedLanguage].find(v => v === 'en' || v ==
 const english = language === 'en';
 document.documentElement.lang = language;
 const messages = {
+  '智能异常':'Anomalies','按相近流量对比延迟和错误率，逐分钟查看证据':'Compare latency and error rates at similar traffic levels. Inspect each minute for evidence.',
+  '选择或输入服务':'Choose or enter a service','分析最新窗口':'Analyze latest window','分钟明细':'Minute details',
+  '筛选分钟':'Filter minutes','全部分钟':'All minutes','仅异常':'Anomalies only','延迟异常':'High latency','错误率异常':'High error rate',
   "匹配方式": "Match",
   "连续文本": "Exact phrase",
   "中文分词（全部）": "Chinese (all tokens)",
@@ -1327,8 +1388,8 @@ function hideError(id) { $(id).classList.add('hidden'); }
 function hashFor(page, params = {}) { const q=new URLSearchParams(); Object.entries(params).forEach(([k,v])=>{if(v!==undefined&&v!==null&&v!=='')q.set(k,v);}); return '#'+page+(q.toString()?'?'+q:''); }
 function parseHash() { const raw=location.hash.slice(1)||'overview'; if(raw.startsWith('trace='))return{page:'trace',id:raw.slice(6),params:new URLSearchParams()}; const [page,query='']=raw.split('?'); return{page,params:new URLSearchParams(query)}; }
 function navigate(hash) { if(location.hash===hash){route();}else{location.hash=hash;} }
-const PAGES = ['overview','topology','traces','logs','metrics','infrastructure','alerts','processes','system'];
-const PAGE_TITLES = {logs:uiText('日志中心'),infrastructure:uiText('基础设施'),overview:uiText('总览大盘'),topology:uiText('服务拓扑'),traces:uiText('调用链'),metrics:uiText('运行时指标'),alerts:uiText('告警中心'),processes:uiText('进程'),system:uiText('系统与存储')};
+const PAGES = ['anomalies','overview','topology','traces','logs','metrics','infrastructure','alerts','processes','system'];
+const PAGE_TITLES = {anomalies:uiText('智能异常'),logs:uiText('日志中心'),infrastructure:uiText('基础设施'),overview:uiText('总览大盘'),topology:uiText('服务拓扑'),traces:uiText('调用链'),metrics:uiText('运行时指标'),alerts:uiText('告警中心'),processes:uiText('进程'),system:uiText('系统与存储')};
 function setPage(page) { PAGES.forEach(p=>$(p+'-page').classList.toggle('hidden',p!==page)); document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===page)); $('breadcrumb').textContent=PAGE_TITLES[page]||page; }
 function timeRange(range, fromId, toId) { const now=Date.now(); if(range==='custom'){const from=$(fromId).value?new Date($(fromId).value).getTime():now-3600000;const to=$(toId).value?new Date($(toId).value).getTime():now;return[from,to];} const span=({'15m':900000,'1h':3600000,'24h':86400000})[range]||3600000;return[now-span,now]; }
 function currentTraceParams() { const range=$('trace-range').value; const [from,to]=timeRange(range,'trace-from','trace-to'); return {range,service:$('trace-service').value,error:$('trace-error').value,minDurationMs:$('trace-min').value,maxDurationMs:$('trace-max').value,q:$('trace-q').value,limit:$('trace-limit').value,fromMicros:from*1000,toMicros:to*1000,participantService:$('trace-participant-service').value,participantInstance:$('trace-participant-instance').value}; }
@@ -1576,7 +1637,7 @@ function openLogs(params){
     back.link.focus();back.link.scrollIntoView({block:'center'});return;
   }
   $('log-search').reset();
-  for(const k of ['traceId','spanId'])$('log-'+k).value=params.get(k)||'';
+  for(const k of ['traceId','spanId','service'])$('log-'+k).value=params.get(k)||'';
   $('log-more').open=!!(params.get('traceId')||params.get('spanId'));
   if($('log-more').open)$('log-kind').value='all';
   if(params.has('fromMs')&&params.has('toMs')){
@@ -2863,10 +2924,200 @@ async function loadRegistryPage(p,selected='') {
   }
 }
 let routeVersion=0;
+const adaptiveEnabled=document.documentElement.hasAttribute('data-adaptive');
+const ad={data:null,page:0,selected:null,ticket:0};
+const adMetrics={
+  adaptive_p95_ms:[english?'P95 latency':'P95 延迟','latencyMs','expectedMs','upperMs','latencyHigh',' ms'],
+  adaptive_error_rate:[english?'Error rate':'错误率','errorRate','expectedRate','upperRate','errorsHigh','%']
+};
+function adTime(ms){return new Date(ms).toTimeString().slice(0,5);}
+function adValue(v,unit){return v==null?'—':Number(v.toFixed(2))+unit;}
+function adBaseline(p){
+  return p.baseline==='daily'?(english?'Same time · 3 days':'近三天同时段'):(english?'Prior hour':'前一小时');
+}
+function adDecision(p){
+  const labels=[];
+  for(const [name,high,weak,action] of [
+    ['P95',p.latencyHigh,p.latencyWeak,p.latencyAction],
+    [english?'Errors':'错误率',p.errorsHigh,p.errorsWeak,p.errorAction]
+  ]){
+    if(!high)continue;
+    const reason=action==='hold'?(english?'waiting for confirmation':'单点超限，暂缓告警'):
+      weak?(english?'confirmed weak signal':'弱异常已确认'):(english?'alert condition met':'满足告警条件');
+    labels.push(name+' · '+reason);
+  }
+  return labels.join('  /  ');
+}
+function adCauses(data){
+  const result=el('section','ad-causes');
+  result.append(el('h3','',english?'Possible causes':'根因候选'));
+  if(!data.causes.length){
+    result.append(el('p','muted',english?'No clear regression or insufficient history.':'未发现明显变化或历史样本不足。'));
+    return result;
+  }
+  result.append(el('p','muted',english?
+    'Compared with the preceding 10 minutes. Ranked by excess errors, then added time. These signals can overlap.':
+    '与前 10 分钟对比，按估算新增错误数、额外耗时排序。各项可能重叠，仅作排查线索。'));
+  for(const [i,c] of data.causes.entries()){
+    const row=el('div','ad-cause');
+    const title=el('div','');
+    title.append(el('strong','',(i+1)+'. '+(c.kind==='sql'?'SQL':english?'Instance':'实例')+' · '+c.label),
+      el('small','muted',(english?'Samples ':'样本 ')+c.history+' → '+c.samples));
+    row.append(title);
+    const delta=(label,before,after,unit)=>{
+      const cell=el('div','');
+      cell.append(el('small','muted',label),el('span','num',adValue(before,unit)+' → '+adValue(after,unit)));
+      row.append(cell);
+    };
+    delta(english?'Mean time':'平均耗时',c.previousMs,c.meanMs,' ms');
+    delta(english?'Error rate':'错误率',c.previousRate,c.errorRate,'%');
+    const actions=el('div','');
+    actions.append(sqlSpanLink(c.sample,english?'Sample trace':'样本链路'));
+    const logs=el('a','',english?'Logs':'日志');
+    logs.href=hashFor('logs',{service:data.service,traceId:c.sample.traceId,fromMs:data.fromMs,toMs:data.toMs});
+    actions.append(logs);row.append(actions);result.append(row);
+  }
+  return result;
+}
+function adLabel(p){
+  if(!p.samples)return english?'No data':'无数据';
+  if(p.latencyHigh==null)return english?'Learning':'样本不足';
+  if(p.latencyHigh&&p.errorsHigh)return english?'Both high':'双项异常';
+  if(p.latencyHigh)return uiText('延迟异常');
+  if(p.errorsHigh)return uiText('错误率异常');
+  return english?'Normal':'正常';
+}
+function adChart(metric){
+  const [name,actual,base,upper,flag,unit]=adMetrics[metric],points=ad.data.points;
+  const box=el('div','card ad-plot'),head=el('div','ad-line'),value=el('div','ad-value');
+  const rule=el('button','btn small',english?'Create alert':'创建告警');
+  rule.onclick=()=>navigate(hashFor('alerts',{adaptive:metric,service:ad.data.service}));
+  head.append(el('h2','',name),rule);
+  const legend=el('div','ad-legend');
+  for(const label of (english?['Observed','Baseline','Upper limit']:['实际值','动态基线','动态上限']))legend.append(el('span','',label));
+  const chart=svg('svg',{viewBox:'0 0 440 150',role:'img',tabindex:'0','aria-label':name+(english?' · Use arrow keys to inspect minutes':' · 方向键查看各分钟')});
+  const max=Math.max(1,...points.map(p=>Math.max(p[actual]||0,p[upper]||0)))*1.08;
+  const x=i=>48+i*13,y=v=>122-v/max*108;
+  for(const tick of [0,.5,1]){
+    const pos=y(tick*max);
+    chart.append(svg('line',{x1:48,x2:425,y1:pos,y2:pos,stroke:'#e4e9f0'}),svg('text',{x:42,y:pos+4,'text-anchor':'end',fill:'#475467','font-size':11},Number((tick*max).toFixed(1))));
+  }
+  for(const i of [0,10,20,29])chart.append(svg('text',{x:x(i),y:143,'text-anchor':i===29?'end':'middle',fill:'#475467','font-size':12},adTime(points[i].startMs)));
+  for(const [key,color,dash] of [[upper,'#b35d05','2 4'],[base,'#087f8c','6 3'],[actual,'#4f46e5','none']]){
+    let path='',connected=false;
+    points.forEach((p,i)=>{
+      if(p[key]==null){connected=false;return;}
+      path+=(connected?'L':'M')+x(i)+' '+y(p[key]);connected=true;
+    });
+    chart.append(svg('path',{d:path,stroke:color,'stroke-dasharray':dash,'stroke-width':2,fill:'none'}));
+  }
+  points.forEach((p,i)=>{
+    if(p[actual]!=null)chart.append(svg('circle',{cx:x(i),cy:y(p[actual]),r:p[flag]?4:1.9,fill:p[flag]?'#d92d20':'#4f46e5'}));
+  });
+  const guide=svg('line',{y1:9,y2:124,stroke:'#667085','stroke-dasharray':'3 3'});
+  chart.append(guide);
+  let index=29;
+  function inspect(i){
+    index=Math.max(0,Math.min(29,i));const p=points[index];
+    guide.setAttribute('x1',x(index));guide.setAttribute('x2',x(index));
+    value.replaceChildren(el('strong','num',adValue(p[actual],unit)),el('span','',adTime(p.startMs)),
+      el('span','', (english?'Baseline ':'基线 ')+adValue(p[base],unit)+' · '+(english?'Limit ':'上限 ')+adValue(p[upper],unit)));
+    if(p[flag]){
+      const weak=metric==='adaptive_p95_ms'?p.latencyWeak:p.errorsWeak;
+      value.append(el('span','badge error',weak?(english?'Weak signal':'弱异常'):(english?'High':'超限')));
+    }
+  }
+  chart.onpointermove=e=>inspect(Math.round(((e.clientX-chart.getBoundingClientRect().left)*440/chart.getBoundingClientRect().width-48)/13));
+  chart.onpointerleave=()=>inspect(29);
+  chart.onkeydown=e=>{if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();inspect(index+(e.key==='ArrowLeft'?-1:1));}};
+  inspect(29);
+  box.append(head,value,legend,chart);return box;
+}
+function adPage(){
+  const filter=$('ad-filter').value,box=$('ad-list');clear(box);
+  const points=ad.data.points.filter(p=>filter==='all'||(filter==='high'?p.latencyHigh||p.errorsHigh:p[filter])).reverse();
+  const offset=ad.page*6;
+  for(const p of points.slice(offset,offset+6)){
+    const row=el('button','ad-row');row.setAttribute('aria-pressed',String(p.startMs===ad.selected));
+    function field(label,text,hot){const v=el('span',hot?'hot':'');v.append(el('small','',label),document.createTextNode(text));row.append(v);}
+    field(adBaseline(p),adTime(p.startMs));
+    field(english?'Traces':'样本数',p.samples);
+    field('P95',adValue(p.latencyMs,' ms'),p.latencyHigh);
+    field(english?'Error rate':'错误率',adValue(p.errorRate,'%'),p.errorsHigh);
+    field(english?'Limits · P95 / errors':'上限 · 延迟 / 错误率',adValue(p.upperMs,' ms')+' / '+adValue(p.upperRate,'%'));
+    row.append(el('span','badge '+(p.latencyHigh||p.errorsHigh?'error':p.latencyHigh==null?'neutral':'ok'),adLabel(p)));
+    row.onclick=()=>adEvidence(p);box.append(row);
+  }
+  if(!points.length)box.append(el('p','state',english?'No matching minutes':'没有符合条件的分钟'));
+  $('ad-prev').disabled=!offset;$('ad-next').disabled=offset+6>=points.length;
+  $('ad-count').textContent=points.length?(offset+1)+' – '+Math.min(offset+6,points.length)+' / '+points.length:'0 / 0';
+}
+async function adEvidence(p){
+  const ticket=++ad.ticket,{service}=ad.data,fromMs=p.startMs,toMs=fromMs+59999;
+  ad.selected=fromMs;adPage();
+  const panel=$('ad-evidence');panel.classList.remove('hidden');
+  const links=el('div','ad-links');
+  function link(label,href){const a=el('a','btn small',label);a.href=href;links.append(a);}
+  link(english?'Participating traces':'参与链路',hashFor('traces',{participantService:service,range:'custom',fromMicros:fromMs*1000,toMicros:toMs*1000+999}));
+  link(english?'Application logs':'应用日志',hashFor('logs',{service,fromMs,toMs}));
+  const detail=el('div');
+  panel.replaceChildren(el('h2','',service+' · '+fmtTime(fromMs)+' · '+adLabel(p)),
+    el('p','muted',adBaseline(p)+' · '+(english?'Comparable minutes ':'可比分钟数 ')+p.peers+' · '+(english?'Baseline ':'基线 ')+adValue(p.expectedMs,' ms')+' / '+adValue(p.expectedRate,'%')),el('p','muted',adDecision(p)),links,detail);
+  panel.focus({preventScroll:true});panel.scrollIntoView({block:'start'});detail.append(el('p','muted',english?'Loading evidence…':'正在加载证据…'));
+  try{
+    const data=await api('/api/anomalies?'+new URLSearchParams({view:'evidence',service,endMs:toMs+1}));
+    if(ticket!==ad.ticket)return;
+    detail.replaceChildren(adCauses(data),el('h3','',english?'Trace samples · up to three per outcome':'链路样本 · 成功与失败各取最慢三条'));
+    for(const t of data.traces){
+      const row=el('div','ad-links');
+      row.append(el('span','badge '+(t.error?'error':'ok'),t.error?uiText('错误'):'OK'),el('strong','num',fmtMsVal(t.durationMs)),sqlSpanLink(t,t.traceId));
+      const a=el('a','',english?'Trace logs':'链路日志');a.href=hashFor('logs',{service,traceId:t.traceId,fromMs,toMs});row.append(a);detail.append(row);
+    }
+    if(!data.traces.length)detail.append(el('p','muted',english?'No traces in this minute':'本分钟没有链路'));
+    detail.append(el('h3','',english?'Slow SQL · same service and minute':'慢 SQL · 同服务同一分钟'));
+    if(data.slowSql.length)renderSqlGroups(detail,data);
+    else detail.append(el('p','muted',english?'No SQL spans in this minute':'本分钟没有 SQL 调用'));
+    if(document.activeElement===panel)panel.scrollIntoView({block:'start'});
+  }catch(e){if(ticket===ad.ticket){const retry=el('button','btn',uiText('重试'));retry.onclick=()=>adEvidence(p);detail.replaceChildren(el('p','hot',e.message),retry);}}
+}
+async function openAnomalies(params,version){
+  setPage('anomalies');hideError('ad-error');
+  const input=$('ad-service'),requested=params.get('service');
+  $('ad-report').classList.add('hidden');
+  $('ad-note').textContent=english?'Loading service minutes…':'正在读取服务分钟数据…';
+  try{
+    await ensureServices();if(version!==routeVersion)return;
+    const services=state.services.filter(s=>!s.startsWith('infra.'));
+    $('ad-options').replaceChildren(...services.map(s=>new Option(s,s)));
+    input.value=requested||services[0]||'';
+    if(!input.value){$('ad-note').textContent=english?'Enter a service or send traces to begin.':'请输入服务名，或先上报链路。';return;}
+    const query=new URLSearchParams({service:input.value});
+    if(params.has('endMs'))query.set('endMs',params.get('endMs'));
+    const report=await api('/api/anomalies?'+query);
+    if(version!==routeVersion)return;
+    ad.data=report;ad.page=0;ad.selected=null;$('ad-filter').value='all';
+    const count=report.points.filter(p=>p.latencyHigh||p.errorsHigh).length;
+    const ready=report.points.filter(p=>p.upperMs!=null).length;
+    $('ad-note').textContent=report.service+' · '+fmtTime(report.fromMs)+' – '+fmtTime(report.endMs)+' · '+(english?
+      count+' anomalous / '+ready+' scored minutes. Minimum 20 traces. Uses the same time on three prior days or falls back to the preceding hour.':
+      '可评估 '+ready+' 分钟，异常 '+count+' 分钟。每分钟至少 20 个样本，优先对比近三天同时段，历史不足时回看前一小时。');
+    $('ad-report').classList.remove('hidden');$('ad-evidence').classList.add('hidden');
+    $('ad-charts').replaceChildren(...Object.keys(adMetrics).map(adChart));adPage();
+    if(params.has('endMs'))adEvidence(report.points.at(-1));
+  }catch(e){if(version===routeVersion){$('ad-note').textContent=english?'Refresh failed':'刷新失败';showError('ad-error',e.message,route);}}
+}
+function bindAnomalies(){
+  for(const [metric,[label]] of Object.entries(adMetrics))$('rule-metric').add(new Option((english?'Adaptive · ':'动态基线 · ')+label,metric));
+  $('ad-form').onsubmit=e=>{e.preventDefault();navigate(hashFor('anomalies',{service:$('ad-service').value.trim()}));};
+  function change(page){ad.page=page;ad.selected=null;ad.ticket++;$('ad-evidence').classList.add('hidden');adPage();}
+  $('ad-filter').onchange=()=>change(0);$('ad-next').onclick=()=>change(ad.page+1);$('ad-prev').onclick=()=>change(ad.page-1);
+}
 async function route() {
   const version=++routeVersion,{page,params}=parseHash();
   logState.controller?.abort();
   if($('log-window').open)$('log-window').close();
+  ad.ticket++;
+  if(page==='anomalies'&&adaptiveEnabled){await openAnomalies(params,version);return;}
   if(page==='logs'&&logEnabled){openLogs(params);return;}
   if(page!=='trace'||params.get('id')!==logState.back?.id)logState.back=null;
   for(const p of [directory,picker,infra]) { clearTimeout(p.timer);p.request?.abort(); }
@@ -2921,7 +3172,15 @@ async function route() {
       back.link.focus();back.link.scrollIntoView({block:'center'});return;
     }
     applyOverviewParams(params);await loadOverview();return;
-  }if(page==='topology'){setPage('topology');$('topo-range').value=params.get('range')||'1h';await loadTopology();return;}if(page==='alerts'){setPage('alerts');await loadAlerts();return;}if(page==='system'){setPage('system');await loadSystem();return;}setPage('traces');$('trace-list-view').classList.remove('hidden');$('trace-detail-view').classList.add('hidden');state.detail=null;applyTraceParams(params);await loadTraceList(); }
+  }if(page==='topology'){setPage('topology');$('topo-range').value=params.get('range')||'1h';await loadTopology();return;}if(page==='alerts'){
+    setPage('alerts');await loadAlerts();
+    const metric=params.get('adaptive'),service=params.get('service');
+    if(version===routeVersion&&adaptiveEnabled&&Object.hasOwn(adMetrics,metric)&&service){
+      openRuleForm({name:service+' · '+adMetrics[metric][0],service,metric,threshold:0,windowMinutes:1,operator:'>',enabled:true,severity:'warning'});
+      history.replaceState(null,'','#alerts');
+    }
+    return;
+  }if(page==='system'){setPage('system');await loadSystem();return;}setPage('traces');$('trace-list-view').classList.remove('hidden');$('trace-detail-view').classList.add('hidden');state.detail=null;applyTraceParams(params);await loadTraceList(); }
 function bindEvents() { document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>navigate('#'+b.dataset.nav));$('trace-range').onchange=()=>updateCustomTime('trace');$('metric-range').onchange=()=>updateCustomTime('metric');
  $('trace-filters').onsubmit=e=>{e.preventDefault();state.cursor=null;state.cursorHistory=[];navigate(hashFor('traces',currentTraceParams()));};
  $('trace-reset').onclick=()=>{['trace-service','trace-min','trace-max','trace-q','trace-error','trace-participant-service','trace-participant-instance','trace-from','trace-to'].forEach(id=>$(id).value='');$('trace-limit').value='50';$('trace-range').value='1h';$('trace-filter-note').textContent='';state.cursor=null;state.cursorHistory=[];navigate('#traces');};
@@ -3411,7 +3670,7 @@ const severityNames={critical:uiText('严重'),warning:uiText('警告'),info:uiT
 function alertValue(value,metric) {
   if(ioRules.has(metric))return Number(value.toFixed(3))+' '+ioUnit(metric);
   if(isMissingRule(metric))return english?(value===1?'1 sample':value+' samples'):value+' 个样本';
-  const unit={redis_hit_rate:'%',redis_evictions:uiText(' 次'),error_rate:'%',p95_ms:' ms',p99_ms:' ms',deadlock_threads:uiText(' 线程'),hikari_timeouts:uiText(' 次'),error_count:uiText(' 次')}[metric]||'';
+  const unit={adaptive_p95_ms:' ms',adaptive_error_rate:'%',redis_hit_rate:'%',redis_evictions:uiText(' 次'),error_rate:'%',p95_ms:' ms',p99_ms:' ms',deadlock_threads:uiText(' 线程'),hikari_timeouts:uiText(' 次'),error_count:uiText(' 次')}[metric]||'';
   return Number(value.toFixed(2))+unit;
 }
 const alertStatuses={
@@ -3444,8 +3703,12 @@ function renderAlerts() {
     evidence.onclick=()=>navigate(metricAlert
       ?hashFor('metrics',{service:e.service,instance:e.instance,poolWaits:poolAlert?'timeouts':null,io:sourceRules.has(e.metric)?'sources':hostIO?(e.metric.startsWith('host_net_')?'network':'disk'):null,device:e.device,group:e.consumerGroup,topic:e.topic,range:'custom',fromMs:from,toMs:to})
       :hashFor('traces',{participantService:e.service,error:errorAlert?'true':'',range:'custom',fromMicros:from*1000,toMicros:to*1000}));
+    if(Object.hasOwn(adMetrics,e.metric)){
+      evidence.textContent=english?'Inspect anomaly':'查看异常';
+      evidence.onclick=()=>navigate(hashFor('anomalies',{service:e.service,endMs:Math.floor(e.triggeredAtMs/60000)*60000}));
+    }
     acts.append(evidence);
-    const description=database?database.label+' · '+(english?'Peak in '+e.windowMinutes+' min':e.windowMinutes+' 分钟峰值'):poolAlert?(english?`HikariCP · ${e.actualValue} acquisition timeout${e.actualValue===1?'':'s'} in ${e.windowMinutes} min`:`HikariCP · ${e.windowMinutes} 分钟内获取连接超时 ${e.actualValue} 次`):sourceRules.has(e.metric)?sourceRules.get(e.metric).rule+' · '+e.windowMinutes+(english?' min':' 分钟'):hostIO?e.device+' · '+ioRules.get(e.metric):e.metric==='kafka_missing' && english?
+    const description=Object.hasOwn(adMetrics,e.metric)?adMetrics[e.metric][0]+(english?' exceeded its dynamic limit':'超过动态上限'):database?database.label+' · '+(english?'Peak in '+e.windowMinutes+' min':e.windowMinutes+' 分钟峰值'):poolAlert?(english?`HikariCP · ${e.actualValue} acquisition timeout${e.actualValue===1?'':'s'} in ${e.windowMinutes} min`:`HikariCP · ${e.windowMinutes} 分钟内获取连接超时 ${e.actualValue} 次`):sourceRules.has(e.metric)?sourceRules.get(e.metric).rule+' · '+e.windowMinutes+(english?' min':' 分钟'):hostIO?e.device+' · '+ioRules.get(e.metric):e.metric==='kafka_missing' && english?
       `${e.consumerGroup} / ${e.topic} · No complete lag sample for ${e.windowMinutes} min`:missing && english? `No metrics for ${e.windowMinutes} min` : redisAlert && english?
       `${e.metric} · ${alertValue(e.actualValue,e.metric)} in ${e.windowMinutes} min`:e.message;
     const msg=el('td','cell-clip',description);msg.title=description;
@@ -3466,7 +3729,7 @@ function renderAlerts() {
     const del=el('button','btn small',uiText('删除'));
     del.onclick=async()=>{if(!confirm(uiText('确认删除规则「')+r.name+(english?'”?':'」？')))return;try{await apiJson('/api/alerts/rules/'+escapeQuery(r.id),'DELETE');toast(uiText('已删除'));resetRulePage();loadAlerts(false);}catch(err){toast(uiText('删除失败：')+err.message);}};
     acts.append(tog,ed,del);
-    tr.append(el('td','',uiText(r.name)),el('td','',[r.service,r.instance,r.consumerGroup,r.topic,r.device].filter(Boolean).join(' / ')),el('td','mono',databaseRules.has(r.metric)?databaseRules.get(r.metric).label+(english?' · peak':' · 峰值'):sourceRules.has(r.metric)?sourceRules.get(r.metric).rule:ioRules.has(r.metric)?ioRules.get(r.metric):r.metric==='hikari_timeouts'?(english?'HikariCP timeouts':'HikariCP 获取超时'):r.metric==='kafka_missing'?kafkaMissingName():r.metric==='infra_missing'?uiText('指标停报'):r.metric),el('td','mono',isMissingRule(r.metric)?alertValue(0,r.metric):`${r.operator} ${r.threshold}`+(ioRules.has(r.metric)?' '+ioUnit(r.metric):'')),el('td','num-cell',r.windowMinutes+'m'),sev,st,acts);
+    tr.append(el('td','',uiText(r.name)),el('td','',[r.service,r.instance,r.consumerGroup,r.topic,r.device].filter(Boolean).join(' / ')),el('td','mono',Object.hasOwn(adMetrics,r.metric)?adMetrics[r.metric][0]:databaseRules.has(r.metric)?databaseRules.get(r.metric).label+(english?' · peak':' · 峰值'):sourceRules.has(r.metric)?sourceRules.get(r.metric).rule:ioRules.has(r.metric)?ioRules.get(r.metric):r.metric==='hikari_timeouts'?(english?'HikariCP timeouts':'HikariCP 获取超时'):r.metric==='kafka_missing'?kafkaMissingName():r.metric==='infra_missing'?uiText('指标停报'):r.metric),el('td','mono',Object.hasOwn(adMetrics,r.metric)?(english?'Adaptive':'动态上限'):isMissingRule(r.metric)?alertValue(0,r.metric):`${r.operator} ${r.threshold}`+(ioRules.has(r.metric)?' '+ioUnit(r.metric):'')),el('td','num-cell',r.windowMinutes+'m'),sev,st,acts);
     Array.from(tr.cells).forEach((cell,i)=>cell.dataset.label=rBody.closest('table').tHead.rows[0].cells[i].textContent);
     rBody.append(tr);
   });
@@ -3504,6 +3767,15 @@ function syncRuleMetric(defaults=false) {
   for(const id of ['rule-service','rule-operator','rule-threshold']) {
     $(id).parentElement.classList.toggle('hidden',missing);
     $(id).disabled=missing;
+  }
+  const adaptive=Object.hasOwn(adMetrics,metric);
+  $('ad-rule-note').classList.toggle('hidden',!adaptive);
+  $('rule-window').disabled=adaptive;
+  if(adaptive){
+    $('ad-rule-note').textContent=english?'Choose one service. Severe spikes fire immediately. Other signals need two of three minutes. Two normal minutes clear the alert.':'请选择单个服务。严重突增直接告警，其他信号需三分钟内两次确认。连续两分钟正常后恢复。';
+    for(const id of ['rule-operator','rule-threshold']){$(id).parentElement.classList.add('hidden');$(id).disabled=true;}
+    $('rule-operator').value='>';$('rule-threshold').value=0;$('rule-window').value=1;
+    return;
   }
   if(missing) {
     $('rule-operator').value='<';
@@ -3879,6 +4151,9 @@ function bindCommercialEvents() {
   $('rule-form').onsubmit=async e=>{
     e.preventDefault();
     const payload={id:$('rule-id').value||undefined,name:$('rule-name').value.trim(),service:$('rule-service').value,metric:$('rule-metric').value,operator:$('rule-operator').value,threshold:Number($('rule-threshold').value),windowMinutes:Number($('rule-window').value),severity:$('rule-severity').value,enabled:$('rule-enabled').checked};
+    if(Object.hasOwn(adMetrics,payload.metric)&&(!payload.service||payload.service==='*')){
+      toast(english?'Choose one service':'请选择单个服务');return;
+    }
     if(databaseRules.has(payload.metric))payload.service=databaseRules.get(payload.metric).service;
     if(ioRules.has(payload.metric))payload.device=$('io-device').value.trim();
     if(isMissingRule(payload.metric))payload.service=$('watch-service').value;
@@ -3905,7 +4180,7 @@ function bindCommercialEvents() {
   setInterval(()=>{const page=parseHash().page;if($('ov-auto').checked&&page==='overview'&&!document.querySelector('#sql-groups .sql-detail:not(.hidden)'))loadOverview();if(page!=='alerts')loadAlerts(true);else if(!alertPages.before)loadAlerts();},15000);
 }
 
-async function init() { bindEvents();if(logEnabled)bindLogs();bindCommercialEvents();loadAlerts(true);route(); }
+async function init() { bindEvents();if(adaptiveEnabled)bindAnomalies();if(logEnabled)bindLogs();bindCommercialEvents();loadAlerts(true);route(); }
 init();
 </script>
 </body>

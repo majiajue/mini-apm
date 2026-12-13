@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import runpy
 import shutil
 import socket
@@ -281,6 +282,59 @@ def exercise(args, proc, connect, tokens, out):
         if args.span_writes:
             call_status = call(client, "/api/system/status?light=true")[1]
 
+    # Optional, isolated AIOps traffic. Give the evaluator real completed
+    # minutes even though the large log fixture has a fixed historical clock.
+    extra_traces = 0
+    ai_times = {"report": [], "evidence": [], "evaluate": []}
+    if args.aiops:
+        suite = runpy.run_path(str(Path(__file__).with_name("check-anomalies.py")))
+        start_minute = int(time.time() // 60)
+        seeded_until = start_minute
+        rng = random.Random(8931)
+
+        def populate(client, lo, hi):
+            nonlocal extra_traces
+            for offset in range(lo, hi, 2):
+                batch = []
+                for minute in range(offset, min(hi, offset + 2)):
+                    batch.extend(suite["traces"]("checkout", minute * 60000, minute,
+                                                 32, False, False, rng))
+                suite["call"](client, tokens["default"]["ingest"], "/v1/traces", batch)
+                extra_traces += len(batch)
+
+        with closing(connect()) as client:
+            for day in (3, 2, 1, 0):
+                anchor = start_minute - 1440 * day
+                populate(client, anchor - 45, anchor + (0 if day == 0 else 6))
+            for metric in suite["METRICS"]:
+                call(client, "/api/alerts/rules", suite["rule"]("checkout", metric), role="admin")
+
+    def monitor_aiops():
+        nonlocal seeded_until
+        with closing(connect()) as client:
+            client.connect()
+            gate.wait()
+            for tick in range(0, fixed, 2):
+                if done.wait(max(0, starts[0] + tick - time.perf_counter())):
+                    break
+                now = int(time.time() // 60)
+                populate(client, seeded_until, now)
+                seeded_until = now
+                for kind, interval in (("report", 2), ("evidence", 10), ("evaluate", 10)):
+                    if tick % interval:
+                        continue
+                    start = time.perf_counter()
+                    if kind == "evaluate":
+                        call(client, "/api/alerts/evaluate", {}, role="admin")
+                    else:
+                        path = f"/api/anomalies?service=checkout&endMs={now*60000}"
+                        data = json.loads(call(client, path + "&view=" + kind)[1])
+                        if kind == "report":
+                            assert data["points"][-1]["upperMs"] is not None
+                        else:
+                            assert data["slowSql"] and data["traces"]
+                    ai_times[kind].append((time.perf_counter() - start) * 1000)
+
     trace_samples.clear()
     done = threading.Event()
     starts, completions = [], []
@@ -297,7 +351,7 @@ def exercise(args, proc, connect, tokens, out):
         wall.append(time.time_ns() // 1000000)
         starts.append(time.perf_counter())
 
-    gate = threading.Barrier(args.clients + 1 + 2 * lanes, action=begin, timeout=45)
+    gate = threading.Barrier(args.clients + 1 + 2 * lanes + int(args.aiops), action=begin, timeout=45)
 
     def fixed_stream(lane, trace):
         with closing(connect()) as client:
@@ -541,6 +595,8 @@ def exercise(args, proc, connect, tokens, out):
     with ThreadPoolExecutor(max_workers=args.clients + 4 + 2 * lanes) as pool:
         rss = pool.submit(sample, done)
         tracer = pool.submit(trace_reads)
+        if args.aiops:
+            monitor = pool.submit(monitor_aiops)
         if fixed:
             streams = [pool.submit(fixed_stream, i, t) for t in (True, False) for i in range(lanes)]
         else:
@@ -564,6 +620,8 @@ def exercise(args, proc, connect, tokens, out):
             if args.span_writes:
                 span_writer.result()
             writes = writer.result()
+        if args.aiops:
+            monitor.result()
         traces = tracer.result()
         peak = rss.result()
     with closing(connect()) as client:
@@ -671,8 +729,8 @@ def exercise(args, proc, connect, tokens, out):
                         logs=summary([ms for ts, ms in write_samples if lo <= ts < hi]),
                         spans=summary([ms for ts, ms in span_samples if lo <= ts < hi]),
                         peakMiB=round(max((v for ts, v in samples if lo <= ts < hi), default=0), 2)))
-            assert n and state["counts"]["spans"] == 1000000 + n * 8
-            assert state["counts"]["traces"] == 1000000 + n
+            assert n and state["counts"]["spans"] == 1000000 + n * 8 + extra_traces * 2
+            assert state["counts"]["traces"] == 1000000 + n + extra_traces
             result["spanWrites"] = summary([ms for _, ms in span_samples])
             result["spansPerSecond"] = round(n * 8 / seconds, 2)
             page = state["emptyLogRanges"]["pageCache"]
@@ -741,6 +799,9 @@ def exercise(args, proc, connect, tokens, out):
                     label: round(max(ms for _, ms in data), 2)
                     for label, data in (("logs", write_samples), ("spans", span_samples))
                 }
+    if args.aiops:
+        result["aiops"] = {kind: summary(values) for kind, values in ai_times.items()}
+        result["aiops"]["seedTraces"] = extra_traces
     (out / "result.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result), flush=True)
     if tier:
@@ -818,7 +879,11 @@ def main():
                         help="Require both fixed-rate streams' aggregate archive P95 below this value")
     parser.add_argument("--max-rss-mib", type=int,
                         help="Require sampled Collector RSS at startup and under load below this value")
+    parser.add_argument("--aiops", action="store_true",
+                        help="add daily history, two adaptive rules, report and evidence queries")
     args = parser.parse_args()
+    if args.aiops and not args.fixed_seconds:
+        parser.error("--aiops needs --fixed-seconds")
     if args.max_archive_write_p95_ms is not None and (
         not args.fixed_seconds or args.max_archive_write_p95_ms <= 0
     ):

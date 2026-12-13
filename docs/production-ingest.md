@@ -891,6 +891,58 @@ java -Xmx128m --class-path 'collector/target/lib/*' scripts/fixtures/VerifyLogMi
   "$work/rich.duckdb" "$start" "$work/rolling"
 ```
 
+<a id="adaptive-alerts"></a>
+### 7072 智能异常检测
+
+**入口**　使用内嵌 DuckDB 的 Rust Collector，登录后打开「智能异常」，选择或输入服务名。可用 `/#anomalies?service=demo-order` 分享最新窗口。点击分钟行查看成功和失败各至多三条最慢样本、同服务同分钟的慢 SQL 分组和应用日志入口。参与链路列表按整条链的开始时间过滤，跨分钟调用优先从样本直接进入。Trace ID 链接可进一步定位日志。相同时间出现的 SQL 或日志不能单独证明根因。
+
+**口径**　按服务统计 `traces` 中有 Span 的服务片段，从片段开始时间归入完整自然分钟。P95 使用 `approx_quantile`，错误率取错误片段占比。每分钟至少 20 个样本。只选样本数在该分钟 2/3 到 1.5 倍之间且至少 20 的历史分钟。先取前 24、48、72 小时各自前后两分钟，三天都有样本且共至少 9 个可比分钟时使用日周期基线。否则取前 60 分钟，至少 12 个可比分钟才判定。日周期以 UTC 固定间隔计算，未区分工作日和节假日。基线是历史分钟指标的中位数，MAD 是相应中位绝对偏差。只检测严格超过上限的升高。
+
+- 延迟上限为基线加 `max(20 ms, 基线 × 0.25, 6 × MAD)`。
+- 错误率用 0 到 100 的百分数表示。若基线为 p，当分钟样本数为 n，上限为 `min(100, p + max(3, 300/n, 6 × MAD, 3 × sqrt(max(p × (100-p), 100) / n)))`。其中 300/n 对应多出 3 个错误的百分点差，减少低流量的偶发误报。
+- 「样本不足」和「无数据」不计为正常。低流量服务可继续使用固定阈值。持续异常可能抬高基线，缓慢劣化仍可能漏检。
+
+**弱异常与降噪**　以上为常规上限。弱延迟幅度为 `max(12 ms, 基线 × 0.15, 3 × MAD)`，弱错误率幅度为 `max(2, 250/n, 3 × MAD, 2.25 × sqrt(max(p × (100-p), 100) / n))`。信号指本分钟超过自身基线加对应幅度。
+
+- 前两个完整分钟里出现过延迟弱信号，当前延迟采用弱上限。错误率需要前两分钟中至少一次超过常规上限，或两次均出现弱信号，当前才采用弱上限。错误率上限不超过 100%。`latencyWeak` 和 `errorsWeak` 标出靠弱上限检出的分钟。
+- 超过当前上限后，若延迟比基线高至少 `max(50 ms, 基线 × 0.5)` 或错误率高至少 `max(12, 600/n)` 个百分点，对应指标直接满足告警条件。否则该指标还需要前两分钟内至少一次弱信号。重查同一分钟不会累积次数。`latencyAction` 和 `errorAction` 分别给出 `fire`、`hold` 或 `clear`，实际事件仍取决于已启用的规则和当前状态。
+
+**根因候选**　选中分钟后对比之前 10 分钟，按实例和脱敏 SQL 指纹各自聚合。入选条件为该分钟至少 3 个样本，历史至少 10 个，平均耗时增加至少 `max(5 ms, 历史均值 × 0.2)` 或估算新增错误至少 2 次。使用当前调用量乘以正向错误率差或平均耗时差估算影响，按新增错误、额外耗时降序取前五。样本优先选错误调用，再按耗时取最慢。一个慢 SQL 也可能计入所在实例的耗时，两项不能相加。
+
+**接口和告警**　查询凭据可访问 `GET /api/anomalies?service=demo-order`。可选 `endMs` 为不晚于当前时间的 epoch 毫秒，向下取整到分钟，右端不包含。返回 30 个点及样本数、可比分钟数、基线、上限和异常标记。增加 `view=evidence` 获取结束时间前一分钟的样本、慢 SQL 和 `causes` 根因候选。历史窗口按现存数据重算。
+
+从图表点「创建告警」，以管理凭据保存。API 沿用 `POST /api/alerts/rules`，示例如下。
+
+```json
+{"name":"Checkout P95","service":"checkout","metric":"adaptive_p95_ms","windowMinutes":1,"operator":">","threshold":0,"severity":"warning","enabled":true}
+```
+
+错误率使用 `adaptive_error_rate`。必须选定一个服务，不能指定实例或通配符。0 是规则占位值，事件保存评估时计算出的实际阈值。每 30 秒评估上一完整分钟，同服务两项共用一次查询。已触发或已确认事件不会重复触发，样本不足保持状态，连续两个可评估的正常分钟后关闭。安装时不会自动为服务创建动态规则。建议先开少数关键服务，观察评估耗时和写队列后逐步扩大。
+
+**复测**　在 `mini-apm/` 下运行，使用已打包的可执行文件。每次使用新目录。脚本在临时端口启动隔离的双租户 HTTPS Collector，合成数据、证书及令牌仅保留在本地目录。压测在常规回放完成后的 30 分钟内启动，按关闭、开启、开启、关闭顺序复制同一回放库，每轮补齐已过去的分钟。两组均保留固定规则和预热，每 5 秒评估一次，开启组另加单服务两条动态规则及每 2 秒一次的图表查询。每个请求都校验响应，503 直接失败。HTTP worker 总数为 `max(16, 2 × clients)`，两个租户均分。每租户两个读连接。
+
+```bash
+bin=/path/to/mini-apm-collector
+out=$(mktemp -d)
+python3 scripts/check-anomalies.py --binary "$bin" --seed 713 --output "$out/replay"
+python3 scripts/benchmark-anomalies.py --binary "$bin" --seed "$out/replay" --output "$out/bench" --clients 32 --seconds 30
+python3 scripts/check-anomalies.py --binary "$bin" --seed 8931 --output "$out/holdout"
+python3 scripts/check-anomalies.py --binary "$bin" --seed 2718 --mild --output "$out/mild"
+python3 scripts/check-anomalies.py --binary "$bin" --seed 98747 --mild --output "$out/unseen"
+python3 scripts/check-anomalies.py --binary "$bin" --periodic --output "$out/periodic"
+```
+
+常规和弱异常回放各有 4 个服务，每项指标含 684 个正常分钟和 36 个异常分钟。`falseFireMinutes` 是正常分钟里满足触发条件的个数，`detectedIncidents` 按每段连续 3 分钟的注入故障计数，每段至少一个触发点就计入。两者都在事件去重和通知静默之前统计。周期场景另测 10 分钟的固定业务峰值，在第四天的峰值中间加入 3 分钟故障。
+
+带归档的混合复测使用上文“大词表混合复测”生成的 `$work/rich.duckdb` 和相同的 `$start`，避免跨 UTC 整点。加 `--aiops` 后额外预热 checkout 服务的 3 天历史和最近 45 分钟，持续补齐新完成的分钟。每 2 秒查询图表，每 10 秒加载证据并评估两条动态规则。32 路并发指日志查询，另有链路详情抽查及两路固定速率写入。该轮评估资源竞争，误报率和召回率单独用带标签回放计算。
+
+```bash
+python3 scripts/benchmark-log-search.py --binary "$bin" --fixture "$work/rich.duckdb" \
+  --tier-start-ms "$start" --application --hours 10 --window 10 --clients 32 \
+  --hint-hours 12 --unique-misses --segmented --span-writes --large-vocabulary \
+  --fixed-seconds 150 --batch-hz 10 --tier-interval 32 --duckdb-mb 512 --aiops --output "$out/mixed"
+```
+
 ### 告警与写入并发压测
 
 从 `mini-apm/` 执行，先构建 Java Collector 和 Rust release。脚本使用新的回环端口和全新目录，无需接入现有 Collector。每轮创建 100 万个合成 MySQL 指标点和 100 条规则，16 路写入共 1 万条 gzip 链路，每条 8 个 Span。另有 2 路链路列表查询和随写入进度发起的 40 次人工评估。DuckDB 256 MiB、2 线程、1 条查询连接。进程 RSS 包含引擎预算以外的内存。
