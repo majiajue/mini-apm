@@ -75,7 +75,7 @@ def run(args):
                 write(count)
                 count += 96
                 s = status()
-                if (s["walSizeBytes"] >= (20 if cycle else 12)*1024**2
+                if (s["walSizeBytes"] >= (20 if cycle else 6)*1024**2
                         or s["storageTiming"]["checkpoint"]["count"] > cycle):
                     break
             wait_for(lambda s: s["storageTiming"]["checkpoint"]["count"]

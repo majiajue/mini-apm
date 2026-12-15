@@ -36,9 +36,13 @@ struct RangeState {
     capacity: usize,
     page_hits: u64,
     page_misses: u64,
+    direct_hits: u64,
     rolling_hits: u64,
     // No forward reuse until the single writer has bounded existing data.
     newest: Option<[i64; 6]>,
+    // Known empty intervals between consecutive committed timestamps.
+    // Never infer a gap across bootstrap, late data or archive publication.
+    gaps: [VecDeque<(i64, i64)>; 6],
     span_invalidations: u64,
     span_batches: u64,
     span_overflows: u64,
@@ -80,6 +84,8 @@ struct Page {
     end: i64,
     saved: Instant,
     rows: Vec<u8>,
+    // End of the first requested prefix, excluding the closing bracket.
+    prefix: Option<(usize, usize, String)>,
     more: bool,
     // Descending timestamps make bounds a pair of binary searches.
     times: Vec<i64>,
@@ -87,6 +93,7 @@ struct Page {
 impl Page {
     fn size(&self) -> usize {
         self.rows.capacity()
+            + self.prefix.as_ref().map_or(0, |(_, _, s)| s.capacity())
             + (self.times.capacity() + self.traces.capacity()) * 8
             + std::mem::size_of::<Self>()
     }
@@ -107,6 +114,16 @@ impl Page {
     }
 }
 
+fn page_cursor(row: &Value) -> Result<String> {
+    Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(
+        &row["timestamp"],
+        &row["traceId"],
+        &row["spanId"],
+        &row["kind"],
+        &row["eventId"],
+    ))?))
+}
+
 fn trim_page(data: &mut Value, limit: usize) -> Result<()> {
     let rows = data["logs"].as_array_mut().context("missing rows")?;
     if rows.len() <= limit {
@@ -114,19 +131,38 @@ fn trim_page(data: &mut Value, limit: usize) -> Result<()> {
     }
     rows.truncate(limit);
     let row = &rows[limit - 1];
-    let next = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(
-        &row["timestamp"],
-        &row["traceId"],
-        &row["spanId"],
-        &row["kind"],
-        &row["eventId"],
-    ))?);
+    let next = page_cursor(row)?;
     data["hasMore"] = json!(true);
     data["nextCursor"] = json!(next);
     Ok(())
 }
 
 impl RangeState {
+    // A queued request can be older than the newest committed batch.
+    // Reuse only up to the first possible change across every selected level.
+    fn coverage(&self, levels: u8, end: i64) -> i64 {
+        let Some(newest) = self.newest else {
+            return end;
+        };
+        newest
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| levels & (1 << i) != 0)
+            .map(|(i, &high)| {
+                if high <= end {
+                    i64::MAX
+                } else {
+                    self.gaps[i]
+                        .iter()
+                        .rev()
+                        .find(|&&(a, b)| a <= end && end <= b)
+                        .map_or(end, |&(_, b)| b)
+                }
+            })
+            .min()
+            .unwrap_or(end)
+    }
+
     fn bytes(&self) -> usize {
         self.pages.iter().map(Page::size).sum()
     }
@@ -247,6 +283,7 @@ impl EmptyRanges {
                 *ts = (*ts).max(bound);
             }
         }
+        state.gaps = Default::default();
         state.archive = Arc::new(archive);
         state.pages.clear();
         state.entries.clear();
@@ -270,6 +307,7 @@ impl EmptyRanges {
             |row| row.get(0),
         )?;
         let mut state = self.0.lock().unwrap();
+        state.gaps = Default::default();
         state.newest = Some(
             [high.max(legacy.unwrap_or(0))
                 .max(archive_end(&state.archive)); 6],
@@ -313,7 +351,17 @@ impl EmptyRanges {
                 .expect("validated level");
             earliest[i] = earliest[i].min(ms);
             if let Some(newest) = &mut state.newest {
-                newest[i] = newest[i].max(ms);
+                let before = newest[i];
+                newest[i] = before.max(ms);
+                let gaps = &mut state.gaps[i];
+                if ms < before {
+                    gaps.clear();
+                } else if ms > before.saturating_add(1) {
+                    if gaps.len() == 16 {
+                        gaps.pop_front();
+                    }
+                    gaps.push_back((before, ms - 1));
+                }
             }
         }
         // Restrict future coverage before acknowledging a matching write.
@@ -353,7 +401,7 @@ impl EmptyRanges {
 
     pub fn status(&self) -> Value {
         let state = self.0.lock().unwrap();
-        json!({"pageCache":{"budgetBytes":state.capacity,"bytes":state.bytes(),"entries":state.pages.len(),"hits":state.page_hits,"misses":state.page_misses,"rollingHits":state.rolling_hits,
+        json!({"pageCache":{"budgetBytes":state.capacity,"bytes":state.bytes(),"entries":state.pages.len(),"hits":state.page_hits,"misses":state.page_misses,"directHits":state.direct_hits,"rollingHits":state.rolling_hits,
             "spanInvalidations":state.span_invalidations,"spanBatches":state.span_batches,"spanOverflows":state.span_overflows},"archive":state.archive.status(),"summary":state.hours.status(),"hits":state.hits,"entries":state.entries.iter().filter(|r| r.empty).count()})
     }
 
@@ -376,14 +424,7 @@ impl EmptyRanges {
             drop(state);
             return search.load(db);
         }
-        let mut terms: Vec<_> = search
-            .filters
-            .iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "fromMs" | "toMs" | "limit"))
-            .collect();
-        terms.sort_unstable();
-        let fingerprint: [u8; 32] =
-            Sha256::digest(serde_json::to_vec(&(&search.kind, terms))?).into();
+        let fingerprint = search.fingerprint()?;
         let start = search.start;
         let end = search.end;
         let limit = search.limit;
@@ -432,11 +473,7 @@ impl EmptyRanges {
                 .map(|(_, &ts)| ts)
                 .max()
         });
-        let through = if high.is_some_and(|ts| ts <= end) {
-            i64::MAX
-        } else {
-            end
-        };
+        let through = state.coverage(levels, end);
         let serial = {
             if let Some(covered) = state
                 .entries
@@ -517,6 +554,12 @@ impl EmptyRanges {
                         .map(|r| r["timestamp"].as_i64().unwrap())
                         .collect(),
                     more: data["hasMore"] == true,
+                    prefix: if rows.len() > limit {
+                        let end = serde_json::to_vec(&rows[..limit])?.len() - 1;
+                        Some((limit, end, page_cursor(&rows[limit - 1])?))
+                    } else {
+                        None
+                    },
                     rows: serde_json::to_vec(rows)?,
                 });
                 trim_page(data, limit)?;
@@ -592,6 +635,52 @@ impl Lookup {
             "invalid context anchor or limit"
         );
         Ok(Self::Context(a))
+    }
+
+    // Only reuse the exact redacted prefix, including its original cursor.
+    // Keep log admission but skip the database reader on hits. Recuts,
+    // contention and larger bodies take the normal bounded path.
+    // Publication and writer invalidations
+    // synchronize on the same state as ordinary searches.
+    pub fn cached_page(&self, ranges: &EmptyRanges) -> Result<Option<Vec<u8>>> {
+        let Self::Page(q) = self else { return Ok(None) };
+        if q.kind != "application" || q.cursor.is_some() || q.limit > 100 {
+            return Ok(None);
+        }
+        let key = q.fingerprint()?;
+        let Ok(_snapshot) = ranges.1.try_read() else {
+            return Ok(None);
+        };
+        let Ok(mut state) = ranges.0.try_lock() else {
+            return Ok(None);
+        };
+        let Some(page) = state.pages.iter().rev().find(|p| p.covers(&key, q)) else {
+            return Ok(None);
+        };
+        let Some((limit, end, next)) = &page.prefix else {
+            return Ok(None);
+        };
+        if *limit != q.limit
+            || *end > 64 * 1024
+            || page.times[0] > q.end
+            || page.times[*limit] < q.start
+        {
+            return Ok(None);
+        }
+        let mut header = json!({"fromMs":q.start,"toMs":q.end,"hasMore":true,"nextCursor":next});
+        if q.filters.get("match").is_some_and(|v| v == "zh") {
+            header["terms"] = json!(q.needles().collect::<Vec<_>>());
+        }
+        let mut bytes = serde_json::to_vec(&header)?;
+        bytes.pop();
+        bytes.extend_from_slice(b",\"logs\":");
+        bytes.extend_from_slice(&page.rows[..*end]);
+        bytes.extend_from_slice(b"]}");
+        let forward = page.end < q.end;
+        state.rolling_hits += u64::from(forward);
+        state.page_hits += 1;
+        state.direct_hits += 1;
+        Ok(Some(bytes))
     }
 
     pub fn run(self, db: Db<'_>, ranges: &EmptyRanges) -> Result<Value> {
@@ -806,6 +895,18 @@ impl Search {
             kind,
             filters: q,
         })
+    }
+
+    fn fingerprint(&self) -> Result<[u8; 32]> {
+        let mut terms: Vec<_> = self
+            .filters
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "fromMs" | "toMs" | "limit"))
+            .collect();
+        terms.sort_unstable();
+        let fingerprint: [u8; 32] =
+            Sha256::digest(serde_json::to_vec(&(&self.kind, terms))?).into();
+        Ok(fingerprint)
     }
 
     fn prune(&mut self, hours: &mut crate::log_hints::Hours) {
@@ -1044,6 +1145,15 @@ impl Search {
     }
 
     pub fn load(mut self, db: Db<'_>) -> Result<Value> {
+        // The summary proves the application branch is empty. Do not plan
+        // a join with spans when no legacy or request branch can contribute.
+        if self.kind == "application"
+            && !self.includes_legacy_errors()
+            && (self.app_start > self.end || self.minutes.as_ref().is_some_and(Vec::is_empty))
+        {
+            return Ok(json!({"logs":[],"hasMore":false,"nextCursor":null,
+                "fromMs":self.start,"toMs":self.end}));
+        }
         let started = Instant::now();
         let mut logs = Vec::new();
         // Ordered inserts let DuckDB skip row groups via timestamp min/max.
@@ -1319,6 +1429,36 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn queued_windows_stop_before_future_rows_and_forget_late_gaps() {
+        let ranges = EmptyRanges::default();
+        ranges.0.lock().unwrap().newest = Some([10; 6]);
+        let add = |ts, level| {
+            ranges.committed(std::iter::once((
+                Kind::ApplicationLogs,
+                &json!({"timestamp":ts,"level":level,"message":"test"}),
+            )));
+        };
+        let limit = |end| ranges.0.lock().unwrap().coverage(u8::MAX, end);
+        add(100, "INFO");
+        add(200, "INFO");
+        add(80, "ERROR");
+        assert_eq!(limit(9), 9);
+        assert_eq!(limit(10), 79);
+        assert_eq!(limit(80), 99);
+        assert_eq!(limit(100), 199);
+        assert_eq!(limit(200), i64::MAX);
+        add(130, "INFO");
+        assert_eq!(limit(120), 120);
+        for i in 1..=20 {
+            add(200 + i * 10, "INFO");
+        }
+        assert_eq!(limit(201), 201);
+        assert_eq!(limit(391), 399);
+        ranges.publish(Archive::default(), true);
+        assert_eq!(limit(391), 391);
+    }
+
+    #[test]
     fn page_cache_recuts_intervals_and_invalidates_late_writes() -> Result<()> {
         let conn = duckdb::Connection::open_in_memory()?;
         let db = Db {
@@ -1343,14 +1483,23 @@ mod tests {
         let both = "WARN,INFO";
         let first = ranges.search(db, make("10", both)?)?;
         assert_eq!(first["logs"][0]["timestamp"], 9);
+        let cached = |end| Lookup::Page(Box::new(make(end, both)?)).cached_page(&ranges);
+        assert!(cached("8")?.is_none()); // top row falls outside the window
+        let direct: Value = serde_json::from_slice(&cached("9")?.unwrap())?;
+        let mut expected = first.clone();
+        expected["toMs"] = json!(9);
+        expected["terms"] = json!(["订单", "失败"]);
+        assert_eq!(direct, expected);
+        assert!(!direct.to_string().contains("secretvalue"));
+        assert_eq!(ranges.status()["pageCache"]["directHits"], 1);
         let next = ranges.search(db, make("8", both)?)?;
         assert_eq!(next, make("8", both)?.load(db)?);
-        assert_eq!(ranges.status()["pageCache"]["hits"], 1);
+        assert_eq!(ranges.status()["pageCache"]["hits"], 2);
         assert_eq!(
             ranges.search(db, make("6", both)?)?,
             make("6", both)?.load(db)?
         );
-        assert_eq!(ranges.status()["pageCache"]["hits"], 1);
+        assert_eq!(ranges.status()["pageCache"]["hits"], 2);
         assert_eq!(ranges.search(db, make("10", "WARN")?)?["logs"], json!([]));
         ranges.committed(std::iter::once((
             Kind::ApplicationErrors,
@@ -1363,6 +1512,7 @@ mod tests {
         )));
         assert_eq!(ranges.status()["pageCache"]["entries"], 0);
         assert_eq!(ranges.status()["entries"], 0);
+        assert!(cached("9")?.is_none());
         assert!(make("9", "WARN,INVALID").is_err());
         Ok(())
     }

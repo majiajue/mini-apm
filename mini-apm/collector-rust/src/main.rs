@@ -768,6 +768,13 @@ async fn search_logs(Extension(app): Extension<App>, request: Request) -> Api {
     // with returning its connection so a later query can never be interrupted.
     let deadline = Instant::now() + Duration::from_secs(12);
     let permit = app.log_searches.acquire_for(Duration::from_secs(6)).await?;
+    if !app.backend.remote()
+        && let Some(body) = search
+            .cached_page(&app.writer.stats.empty_logs)
+            .map_err(storage)?
+    {
+        return Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response());
+    }
     let running = Arc::new(std::sync::Mutex::new(None));
     let active = running.clone();
     let stats = app.writer.stats.clone();
@@ -1177,6 +1184,30 @@ async fn purge_route(Extension(app): Extension<App>, Query(q): Query<queries::Qu
     .into_response())
 }
 async fn status(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
+    // Avoid count(DISTINCT trace_id) and archive scans when sampling
+    // physical allocation. No path or other tenant's catalog is returned.
+    if queries::option(&q, "blocks") == Some("true") {
+        if app.backend.remote() {
+            return Err(ApiError::Bad(
+                "block sampling requires embedded storage".into(),
+            ));
+        }
+        let state = app.clone();
+        return app
+            .read(move |db| {
+                let mut blocks = queries::database_blocks(db)?;
+                blocks["walBytes"] = json!(state.backend.wal_bytes());
+                blocks["fileBytes"] = json!(
+                    state
+                        .backend
+                        .path()
+                        .and_then(|p| p.metadata().ok())
+                        .map(|m| m.len())
+                );
+                Ok(Some(blocks))
+            })
+            .await;
+    }
     match queries::option(&q, "light") {
         Some("true") => Ok(Json(runtime_status(&app, true)).into_response()),
         None | Some("false") => {
@@ -1234,6 +1265,8 @@ fn runtime_status(state: &Collector, light: bool) -> Value {
         }
         data["writerWarmup"] =
             json!({"parallel":state.writer.parallel_warmup,"elapsedMs":state.writer.warmup_ms});
+        data["writerWarmup"]["indexCheckpoint"] = stats.index_checkpoint.status();
+        data["writerWarmup"]["indexProbeFailures"] = json!(load(&stats.index_probe_failures));
         data["writeStalls"] = stats.timing.write_stalls();
         data["fileSizeBytes"] = json!(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
         data["walSizeBytes"] = json!(state.backend.wal_bytes().unwrap_or(0));

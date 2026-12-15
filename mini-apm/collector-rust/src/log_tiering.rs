@@ -66,7 +66,7 @@ fn row_count(db: Db<'_>, predicate: &str) -> Result<i64> {
 }
 
 fn cleanup_plan(db: Db<'_>, predicate: String, rows: i64, split: bool) -> Result<Vec<Cleanup>> {
-    // At ~8 WAL bytes per row this targets about 2.7 MiB per commit
+    // At ~8 WAL bytes per row this targets about 2.3 MiB per commit
     // for evenly distributed timestamps. It is not a hard size limit.
     if !split || rows < 524_288 {
         return Ok(vec![Cleanup { predicate, rows }]);
@@ -78,7 +78,7 @@ fn cleanup_plan(db: Db<'_>, predicate: String, rows: i64, split: bool) -> Result
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let count = ((rows - 1) / 350_000 + 1).min(8);
+    let count = ((rows - 1) / 300_000 + 1).min(8);
     let edge = |i: i64| first + (last - first + 1) * i / count;
     let mut plan = Vec::new();
     let mut remaining = rows;
@@ -176,6 +176,9 @@ pub struct Tiering {
 const MIB: u64 = 1024 * 1024;
 // Leave room for a million-row delete plus telemetry during the export.
 // Smaller budgets retain the original 4 MiB automatic checkpoint cycle.
+// The first flush can still contain cold index pages. Limit the WAL
+// contribution there without increasing steady-state checkpoint frequency.
+const INITIAL_WAL: u64 = 6 * MIB;
 const BACKGROUND_WAL: u64 = 12 * MIB;
 // A large archive delete can put two checkpoints almost back-to-back.
 // Let a modest WAL grow for a minute, retaining the old trigger as a bypass.
@@ -241,14 +244,29 @@ impl Stats {
         // Offer one ordinary checkpoint after a burst even for a short WAL.
         // A no-op with no WAL cannot do useful work. Wait for new changes.
         let catch_up = !busy && self.deferred_merges > 0 && wal > 0;
-        let spaced = self
-            .last_checkpoint
-            .is_none_or(|t| now.duration_since(t) >= CHECKPOINT_SPACING);
-        (
-            wal >= URGENT_WAL || (wal >= BACKGROUND_WAL && spaced) || catch_up,
-            busy,
-        )
+        let due = match self.last_checkpoint {
+            None => wal >= INITIAL_WAL,
+            Some(t) => wal >= BACKGROUND_WAL && now.duration_since(t) >= CHECKPOINT_SPACING,
+        };
+        (wal >= URGENT_WAL || due || catch_up, busy)
     }
+}
+
+// On a large, freshly opened file the first inserts can fault in most
+// ART blocks. Flush smaller groups only during startup and never wait for
+// the archive lock. The preceding commit is already durable.
+pub fn warm_indexes(db: Db<'_>, stats: &crate::writer::Stats) -> Result<()> {
+    let Ok(_slot) = MAINTENANCE.try_lock() else {
+        return Ok(());
+    };
+    let bytes: i64 = db.conn.query_row(
+        "SELECT coalesce(sum(memory_usage_bytes),0)::BIGINT FROM duckdb_memory() WHERE tag='ART_INDEX'",
+        [], |row| row.get(0),
+    )?;
+    if bytes >= 24 * MIB as i64 && crate::load(&stats.depth) == 0 {
+        stats.index_checkpoint.measure(|| db.exec("CHECKPOINT"))?;
+    }
+    Ok(())
 }
 
 fn checkpoint_db(db: Db<'_>, defer: bool) -> Result<()> {
@@ -456,12 +474,13 @@ impl Tiering {
         // Keep the first automatic cycle short after schema changes. Only
         // expand the budget once a WAL rollover has actually been observed.
         let stats = &app.writer.stats;
-        let (warmup, due, defer) = {
+        let (warmup, due, defer, before) = {
             let mut s = self.stats.lock().unwrap();
             let previous = std::mem::replace(&mut s.last_wal, wal);
             let batches = crate::load(&stats.telemetry_batches);
+            let before = s.last_batches;
             let (due, defer) = s.checkpoint_plan(Instant::now(), batches, wal);
-            (!s.warmed && wal < previous, due, defer)
+            (!s.warmed && wal < previous, due, defer, before)
         };
         if !warmup && !due {
             return Ok(Value::Null);
@@ -471,6 +490,11 @@ impl Tiering {
         if warmup {
             session.run(use_fallback)?;
             self.stats.lock().unwrap().warmed = true;
+        }
+        // Prefer the gap immediately after a writer commit. Never delay an
+        // urgent flush. Recheck queue state after yielding to the writer.
+        if due && defer && wal < URGENT_WAL {
+            self.yield_before_commit(stats, before);
         }
         if !due || stats.executing.load(Ordering::Relaxed) || crate::load(&stats.depth) > 0 {
             return Ok(Value::Null);
@@ -824,6 +848,23 @@ mod tests {
     use crate::{db::Backend, writer};
 
     #[test]
+    fn cleanup_limits_evenly_distributed_million_row_deletes() -> Result<()> {
+        let mut session = Session::new(Backend::Embedded {
+            path: ":memory:".into(),
+            threads: 1,
+            memory: 128,
+            temp: 0,
+        });
+        session.run(|db| {
+            db.exec("CREATE TABLE application_logs AS SELECT i AS timestamp_ms FROM range(1000000) AS r(i)")?;
+            let plan = cleanup_plan(db, predicate(0), 1_000_000, true)?;
+            assert_eq!(plan.len(), 4);
+            assert!(plan.iter().all(|part| part.rows == 250_000));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn cleanup_rechecks_each_range_and_keeps_concurrent_inserts() -> Result<()> {
         let mut session = Session::new(Backend::Embedded {
             path: ":memory:".into(),
@@ -866,6 +907,8 @@ mod tests {
         let now = Instant::now();
         let mut s = Stats::default();
         assert_eq!(s.checkpoint_plan(now, 0, 100), (false, false));
+        assert_eq!(s.checkpoint_plan(now, 0, INITIAL_WAL - 1), (false, false));
+        assert_eq!(s.checkpoint_plan(now, 0, INITIAL_WAL), (true, false));
         for i in 1..=10 {
             assert_eq!(s.checkpoint_plan(now, i, BACKGROUND_WAL), (true, true));
             s.deferred_merges += 1;

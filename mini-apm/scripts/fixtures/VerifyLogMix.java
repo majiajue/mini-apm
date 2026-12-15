@@ -28,6 +28,32 @@ class VerifyLogMix {
         return hashes;
     }
 
+    // Closed, read-only snapshots only. Free blocks can be reused by any
+    // table. Separately count slots in one non-null column per row group,
+    // including slots still occupied by deleted rows until compaction.
+    private static void allocation(Statement sql, String catalog) throws Exception {
+        try (var rows = sql.executeQuery("SELECT block_size,total_blocks,used_blocks,free_blocks "
+                + "FROM pragma_database_size() WHERE database_name='" + catalog + "'")) {
+            if (!rows.next()) throw new AssertionError("Missing block counts");
+            System.out.printf("%s blockBytes=%d blocks=%d used=%d free=%d%n",
+                    catalog, rows.getLong(1), rows.getLong(2), rows.getLong(3), rows.getLong(4));
+        }
+        for (String table : List.of("application_logs", "spans", "traces")) {
+            String name = catalog + "." + table;
+            try (var rows = sql.executeQuery("""
+                    SELECT count(*),coalesce(sum(slots),0),(SELECT count(*) FROM %s)
+                    FROM (SELECT row_group_id,sum(count) slots FROM pragma_storage_info('%s')
+                          WHERE column_id=0 AND segment_type <> 'VALIDITY' AND persistent
+                          GROUP BY row_group_id)
+                    """.formatted(name, name))) {
+                if (!rows.next()) throw new AssertionError("Missing row group stats");
+                long slots = rows.getLong(2), visible = rows.getLong(3);
+                System.out.printf("%s groups=%d slots=%d visible=%d gap=%d%n",
+                        name, rows.getLong(1), slots, visible, slots - visible);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length < 3) throw new IllegalArgumentException("Expected FIXTURE START_MS RUN_DIR ...");
         long end = Long.parseLong(args[1]) + 10 * 3600000L;
@@ -35,6 +61,7 @@ class VerifyLogMix {
              var sql = db.createStatement()) {
             sql.execute("SET threads=2; SET memory_limit='256MB'");
             sql.execute("ATTACH " + quote(Path.of(args[0])) + " AS seed (READ_ONLY)");
+            allocation(sql, "seed");
             var original = hourly(sql, "seed.application_logs", end);
             for (int i = 2; i < args.length; i++) {
                 Path dir = Path.of(args[i]);
@@ -61,6 +88,7 @@ class VerifyLogMix {
                     if (!rows.next() || rows.getLong(1) != batches * 4 || rows.getLong(2) != 8 || rows.getLong(3) != 8)
                         throw new AssertionError("Missing or partial traces");
                 }
+                allocation(sql, "live");
                 sql.execute("DETACH live");
                 System.out.printf("PASS %s 10 hourly counts and hashes, %d new events, %d complete traces, %d spans%n",
                         dir, batches * 32, batches * 4, batches * 32);

@@ -194,6 +194,12 @@ def check_detail_cache(port, keys, context, audit):
         def counters():
             return request("/api/system/status?light=true")["traceDetailCache"]
 
+        for tenant in ("default", "tenant-b"):
+            blocks = request("/api/system/status?blocks=true", tenant=tenant)
+            assert blocks["blockSize"] > 0 and blocks["fileBytes"] > 0
+            assert blocks["usedBlocks"] + blocks["freeBlocks"] == blocks["totalBlocks"]
+            assert "counts" not in blocks and "path" not in blocks
+        request("/api/system/status?blocks=true", role="ingest", expected=403)
         request(path, expected=404)
         request("/v1/traces", root, role="ingest")
         first = request(path)

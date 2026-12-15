@@ -1290,6 +1290,86 @@ java -Xmx128m --class-path logs/tier6/duckdb.jar scripts/fixtures/VerifyLogMix.j
 - HTTPS 双租户测试覆盖批写回滚、去重、链路缓存失效、应用日志、冷热查询与生命周期。8 轮后台检查点在持续写入时均暂缓合并，空闲后常规检查点成功，随后强制结束测试进程。重启并行预热后恢复 75936 行，重投第一批和最后一批均不增加行数。百万行归档中途插入迟到行，2 次提交清理，暂缓 333334 行，强制重启后冷热重叠去重和重新合并通过。
 - 隔离端口真实 Node / Python → demo-order → demo-stock 各 8 个 Span，父子关系、JDBC 归属和跨服务时间顺序通过。另测 OTLP HTTP JSON 迟到子 Span 后缓存刷新。首次追加验证遇到端口尚未释放，检查无监听后使用独立测试目录重试。首次只启动探针时能看到真实 500 和堆栈，没有收到文件日志。按生产接入说明开启 MDC、Tomcat 访问日志、Logstash 文件并执行 `ship-tomcat-access.py`、`ship-application-errors.py` 后，再发 `/api/orders/1?fail=true`，入口状态 500、异常堆栈、一条请求日志和一条 ERROR 的 Trace ID / Span ID 均吻合。慢请求、隔离、进程和指标也已核对。
 
+### 4.76 大库索引预热、日志首页直接复用与磁盘空间观测（2026-12-16）
+
+**定位**　在 `logs/p8` 中使用测试夹具的独立副本和收集端同版 DuckDB 动态库，通过本地 Python ctypes 对照写入 6000 行 traces 和 12000 行 spans。写后 ART 内存约 190 MiB，检查点 4.91 秒。将 `max_vacuum_tasks` 从 1 调到 0 后仍需 4.86 秒。单独写 traces 的检查点 1.96 秒。另一副本分段观察到索引占用随写入分批上升。昂贵的检查点与首次大量索引页写回一致，不宜仅用 WAL 大小判定冷启动成本。线上库和原夹具未改写。
+
+**实现**　`collector-rust/src/writer.rs` 与 `log_tiering.rs` 按慢写和索引占用有界分段刷盘，启动额外检查点发生在事务提交成功之后、回执之前，单独统计。首个后台检查点提前至 WAL 达到 6 MiB，后续仍为 12 MiB，20 MiB 可跳过间隔，32 MiB 自动兜底。`log_search.rs` 在既有准入和失效机制下直接复用已脱敏首页前缀，按级别记录最近的无数据区间，在索引证明应用日志分支为空且无其他分支时跳过查询。`queries.rs` 按连接复用链路详情预编译语句。`main.rs` 增加租户内的块统计和启动诊断。压测脚本增加预置链路端到端分位数和磁盘采样，关库校验脚本增加只读行组对照。设计见 11.7.17。
+
+**试验和失败**　首次本地探测调用了当前动态库未导出的打印函数，改用结果读取接口。135 秒试验仅按 ART 占用触发，累计执行 38 次额外检查点，且让缓存命中绕过日志队列。搜索降至 351.74 QPS，日志 / Span 写入 P99 为 509.71 / 509.19 ms。撤回该方式。第二次 142 秒试验恢复统一准入、按慢写探测并限制为最多 8 次，写入 P99 76.49 / 72.65 ms，搜索 725.18 QPS，RSS 峰值 443.58 MiB，但最慢单批仍有 636 ms。
+
+**长测命令**　沿用 4.75 同盘独立副本、两租户预算、默认租户承载业务流量。1000 万条应用日志、100 万条既有链路、32 个 HTTPS 搜索客户端，日志和 Span 每路固定每秒 10 批、每批 32 行，归档间隔 165 秒，另有链路抽查、审计和 AIOps。三轮各使用新目录。下例为第三轮，第一轮和第二轮分别使用 `v4/full` 和 `v5/final` 两组构建名和数据目录名。
+
+```bash
+cd mini-apm
+export DUCKDB_LIB_DIR="$PWD/logs/log10.Oc79sV/v5" DYLD_LIBRARY_PATH="$PWD/logs/log10.Oc79sV/v5"
+bash scripts/package-rust.sh logs/p8/v6
+(cd collector-rust && cargo fmt --check && cargo clippy --release --locked --offline --all-targets --no-deps -- -D warnings && cargo test --release --locked --offline)
+bin=logs/p8/v6/mini-apm-collector
+python3 scripts/benchmark-log-search.py --binary "$bin" --fixture logs/tier6/rich.duckdb \
+  --tier-start-ms 1797109200000 --application --hours 10 --window 10 --clients 32 \
+  --segmented --span-writes --large-vocabulary --hint-hours 12 --unique-misses \
+  --fixed-seconds 600 --tier-interval 165 --aiops --mixed-trace-ids --trace-cache-kib 1024 \
+  --sample-blocks --duckdb-mb 512 --max-archive-write-p95-ms 100 --max-rss-mib 500 \
+  --max-write-p99-ms 100 --max-archive-write-p99-ms 100 --max-minute-write-p99-ms 100 \
+  --output logs/p8/last
+```
+
+第一轮最慢批次与 837.12 ms 的首个后台检查点重叠，首分钟门限失败。额外检查点结束后仍有 137 和 234 ms 的慢提交。第二轮在慢写恢复到连续 4 个快批次时检查残余索引占用，持续写入期间非紧急检查点在时间预算内优先选择提交后的空档。第二、三轮额外的独立 HTTPS 客户端在主负载 30 秒后每秒顺序读取一个重复和一个不同的历史 ID，共 560 对，用于检查客户端排队影响。它的样本不计入主压测链路分位数，但会占用收集端资源并计入审计及缓存命中计数。三轮主负载保持相同。第二轮归档时 Span P99 超标，第三轮将均匀百万行清理从三笔拆为四笔，降低单笔 WAL 增量。第三轮首次启动因本地脚本和输出目录同名在创建目录时退出，改用全新目录 `last` 从头计时。
+
+| 日志 / Span，未标注时延迟为 ms | 4.75 最终版 | 本次第一轮 | 本次第二轮 | 四笔清理 |
+| --- | ---: | ---: | ---: | ---: |
+| 计时负载（秒） | 600.086 | 600.073 | 600.062 | 600.09 |
+| 并行初始化 / 启动就绪 / 就绪后预热（秒） | 15.71 / 20.73 / 13.06 | 15.68 / 20.80 / 15.63 | 15.77 / 20.98 / 15.00 | 15.70 / 23.56 / 15.12 |
+| 预热最长提交 | 5009.61 | 513.28 | 485.71 | 485.45 |
+| 预热最慢回执 | 未单列 | 1761.22 | 1638.75 | 1646.52 |
+| 最慢单批 | 558.75 / 559.12 | 851.03 / 836.98 | 383.01 / 409.49 | 381.72 / 443.28 |
+| 全程写入 P95 | 26.02 / 26.36 | 31.08 / 38.95 | 26.38 / 31.11 | 29.82 / 35.45 |
+| 全程写入 P99 | 60.94 / 62.62 | 65.26 / 69.98 | 65.30 / 72.81 | 60.48 / 63.12 |
+| 最慢一分钟写入 P99 | 82.03 / 82.83 | 254.19 / 322.33 | 101.61 / 101.52 | 86.43 / 96.26 |
+| 归档期间写入 P95 | 62.23 / 63.64 | 66.55 / 82.61 | 66.57 / 93.20 | 82.19 / 77.16 |
+| 归档期间写入 P99 | 64.35 / 95.86 | 69.99 / 98.71 | 75.38 / 105.20 | 99.98 / 104.33 |
+| 成功搜索 / 每秒 / 搜索 P95 | 394165 / 656.85 / 121.48 | 1087289 / 1811.93 / 47.36 | 1278022 / 2129.82 / 39.67 | 1296496 / 2160.5 / 39.25 |
+| 链路 P95 全程 / 归档 | 5.36 / 37.81 | 7.90 / 15.36 | 6.48 / 42.68 | 6.06 / 38.81 |
+| 后台检查点次数 / 最长耗时 | 8 / 636.41 | 8 / 837.12 | 8 / 461.13 | 8 / 438.68 |
+| 启动 / 预热 / 负载峰值 RSS（MiB） | 372.42 / 383.16 / 461.72 | 371.47 / 387.52 / 489.62 | 370.52 / 381.94 / 473.12 | 372.62 / 380.5 / 488.72 |
+
+**第三轮验收**　600.09 秒内日志和 Span 各完成 6000 批，队列峰值 7，结束为 0，失败、拒绝、回滚、归档失败和后台检查点失败均为 0。空闲期 RSS 峰值 471.20 MiB，收集端四段采样最大值 488.72 MiB，低于 500 MiB，不含压测客户端。全程与最差分钟写入 P99 均通过。三段归档窗口每路合计 113 批，P95 均通过，日志 P99 99.98 ms 已极接近门限。Span P99 104.33 ms 是唯一失败项，脚本保存结果后按原门限返回 1。末次归档中四笔清理最慢提交 51.41 ms，第二轮三笔中最慢 67.57 ms。减少单笔成本后总提交时间仍约 202 ms，让行时间增加，不能据此承诺所有窗口都低于 100 ms。
+
+**启动和尾延迟**　第三轮 110 次预置请求 P95 为 973.78 ms，包含 7 次额外检查点，检查点总计 7.17 秒，最长 1.24 秒，探测失败 0。预热单笔提交的 5 秒停顿在三轮中均未复现，但第三轮从启动到稳定负载共约 38.68 秒，4.75 为 33.79 秒。计时负载最慢日志和 Span 分别始于第 404.0、482.2 秒，都在归档窗口之间，分别与 412.59、427.06 ms 的检查点重叠。最慢单批较 4.75 缩短，但仍有明显阻塞。
+
+**搜索和链路**　第三轮搜索吞吐为 4.75 的 3.29 倍，首页复用率 83.76%。主压测混合链路查询共 9921 次，P95 比 4.75 高 0.70 ms，归档期 176 次，高 1.00 ms。重复 / 不同 ID 的全程 P95 为 5.29 / 6.69 ms，归档期 6.84 / 38.81 ms。独立低速 HTTPS 抽查 1120 次，合并 P95 1.41 ms，负载与客户端调度不同，不替代主结果。链路 P95 相比第二轮下降，但相对 4.75 未达优化目标。
+
+**磁盘**　第三轮 256 KiB 块从就绪时 4240 个升至预置后 4400 个，计时第 30 秒至关库为 4398 个，文件 1099.51 MiB，较就绪增加 39.5 MiB。归档 300 万行后有 774 个空闲块，停止负载约 8.57 秒后观测到 1.80 秒的空闲合并完成，推迟合并计数和 WAL 归零，782 个空闲块可复用，约 195.5 MiB，占 17.78%。第三轮同时在 APFS 对同一测试主库用只读 `F_LOG2PHYS_EXT` 每 30 秒统计连续设备区段，首次约在计时第 18 秒，761 段，末次负载内采样 815 段，关库后 820 段，较首次增长 7.75%，采样时文件大小相同。辅助脚本也检查了空文件、普通文件和稀疏文件。此指标不覆盖 WAL、审计和冷文件。三轮使用独立副本，无法合并成同一库的半小时趋势，也不能外推多日物理碎片和 SSD 写放大。
+
+**校验命令**　路径均从 `mini-apm/` 开始。下列压测、回归和迁移输出目录都必须使用新路径。临时脚本与原始数据只保存在本地 `logs/p8/`。
+
+```bash
+for suite in check-checkpoint-recovery check-trace-batch check-application-logs check-log-lifecycle check-log-tiers; do
+  python3 "scripts/$suite.py" --binary "$bin" --output "logs/p8/$suite-6"
+done
+python3 scripts/check-log-lifecycle.py --binary "$bin" --output logs/p8/split6 --split-cleanup
+python3 scripts/check-checkpoint-recovery.py --binary logs/p8/v5/mini-apm-collector --cycles 8 --output logs/p8/recovery8
+java -Xmx128m --class-path logs/tier6/duckdb.jar scripts/fixtures/VerifyLogMix.java \
+  logs/tier6/rich.duckdb 1797109200000 logs/p8/last
+python3 scripts/sample-file-runs-macos.py logs/p8/last/mini-apm.duckdb
+MAVEN_OPTS="-Dmaven.repo.local=$HOME/.m2/repository" bash scripts/build.sh
+java -cp 'agent-core/target/agent-core.jar:bridge/target/bridge.jar:dist/agent/lib/asm-9.7.1.jar' mini.apm.agent.selftest.SelfTest
+shasum -a256 data/*.jsonl > logs/p8/before
+for i in 1 2; do
+  java -cp 'collector/target/classes:collector/target/lib/*' mini.apm.collector.storage.JsonlMigrator data logs/p8/migration.duckdb
+done
+shasum -a256 -c logs/p8/before
+```
+
+**构建和自测**　Rust 离线 release 打包、fmt、Clippy 和 77 项测试通过。Java 离线构建、SelfTest 通过。只读迁移到独立库，进程、链路、指标、事件首次分别导入 46、105、18547、46 条，第二次全部跳过，失败 0，四份原文件 SHA-256 不变。第二轮版另做 8 次推迟合并、强停、WAL 恢复和重复提交，核对 73056 行通过。
+
+**端到端**　第三轮版五项回归与分段清理专项均通过，覆盖 TLS、跨租户隔离、块统计权限、重复写入、回滚、强停恢复、迟到数据和冷热重合重建。专项中三笔清理已提交，另 25 万行延后。对三轮结果库分别执行关库校验，每轮十小时冷热日志计数和哈希一致，新增 192000 条应用日志、24000 条完整链路及 192000 个 Span。第三轮热日志 67 个行组，7192000 个持久化槽位，等于可见行数，链路和 Span 差额也均为 0。独立解析第三轮 1313325 条审计事件，1313263 个唯一完成请求，62 对管理操作开始和结束，未发现残缺行或缺失配对。
+
+在独立端口用本地脚本 `python3 logs/p8/new-real-6.py real6`、`python3 logs/p8/new-otlp-fragments-6.py`、`python3 logs/p8/check-demo-6.py shipped6` 发真实请求。Node 和 Python 分别经过两级 Java 各 8 个 Span，服务分布 2 / 3 / 3，检查 HTTP EXIT 与下游 ENTRY 父子关系、JDBC 和时间顺序。OTLP JSON 迟到子 Span 能刷新缓存。真实 500 经请求日志和 ERROR 采集脚本回查到同一 Trace 和 Span，堆栈 4096 字符，M1 隔离、指标、进程与慢请求通过。未替换日常运行服务。
+
+**下一步**　分别记录归档导出、同步与清理时的单批排队和链路读耗时，重点复测不同 ID 的冷查和检查点重叠时的最慢写入。在同一数据库上按固定保留周期多轮回补和归档，继续观察区段数及空闲块复用。
+
 ## 5. M9 已确定的边界
 
 - 默认由 Collector 内嵌 DuckDB，文件为 `mini-apm/data/mini-apm.duckdb`。显式配置 Quack 时启动独立 DuckDB 存储进程。

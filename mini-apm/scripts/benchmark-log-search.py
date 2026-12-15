@@ -124,7 +124,8 @@ def check_limits(result, write_ms, rss_mib, p99_ms=None, minute_ms=None, archive
             elif series["p99Ms"] >= archive_ms:
                 failures.append(f"{key} archive P99 {series['p99Ms']} ms >= {archive_ms} ms")
     if rss_mib is not None:
-        peak = max(result["startupSampleRssMiB"], result.get("warmupSampleRssMiB", 0), result["peakRssMiB"])
+        peak = max(result["startupSampleRssMiB"], result.get("warmupSampleRssMiB", 0),
+                   result["peakRssMiB"], result.get("idleSampleRssMiB", 0))
         if peak >= rss_mib:
             failures.append(f"Collector RSS {peak} MiB >= {rss_mib} MiB")
     if failures:
@@ -136,6 +137,7 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
     end = (tier or START) + args.hours * HOUR
     samples, trace_samples, write_samples, search_samples, moves = [], [], [], [], []
     checkpoints = []
+    block_samples, seed_times = [], []
     cn = {
         "info": "订单处理步骤",
         "error": "订单处理失败",
@@ -163,6 +165,20 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
                 assert response.status == expected, (path, response.status, expected)
             return response.status, raw, response.getheader("X-APM-Request-ID")
 
+    def sample_blocks(client, phase, health):
+        if not args.sample_blocks:
+            return
+        data = json.loads(call(client, "/api/system/status?blocks=true")[1])
+        total, used, free = (data[k] for k in ("totalBlocks", "usedBlocks", "freeBlocks"))
+        assert data["blockSize"] > 0 and used + free == total and min(used, free) >= 0
+        data.update(phase=phase, observedMs=time.time_ns()//1000000,
+                    movedRows=health["logTiering"]["movedRows"],
+                    checkpoints=health["storageTiming"]["checkpoint"]["count"],
+                    deferred=health["logTiering"]["deferredMergeCycles"],
+                    checkpointUs=health["storageTiming"]["checkpoint"]["lastUs"],
+                    freePercent=round(100 * free / max(total, 1), 2))
+        block_samples.append(data)
+
     def rss_kib():
         return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(proc.pid)]))
 
@@ -183,6 +199,7 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
                                                 observedMs=samples[-1][0], failures=info["checkpointFailures"]))
                     if args.fixed_seconds and time.perf_counter() >= next_sample:
                         next_sample += 30
+                        sample_blocks(client, "load", health)
                         print("progress", json.dumps(dict(
                             searches=len(search_samples), writtenBatches=health["telemetryBatches"],
                             failed=health["failedWrites"], cache=health["emptyLogRanges"]["pageCache"],
@@ -219,6 +236,7 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
         # Keep sampling RSS while validating fixtures and seeding AIOps.
         # Do not poll DuckDB or charge these samples to the timed phase.
         warmup = sampler.submit(sample, warmed)
+        sample_blocks(client, "ready", state)
         counts = state["counts"]
         archived = state["emptyLogRanges"]["archive"]["rows"] if args.archive_root else 0
         hot = 1000000 * args.hours - archived
@@ -362,7 +380,10 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
                 for minute in range(offset, min(hi, offset + 2)):
                     batch.extend(suite["traces"]("checkout", minute * 60000, minute,
                                                  32, False, False, rng))
+                sent = time.perf_counter()
                 suite["call"](client, tokens["default"]["ingest"], "/v1/traces", batch)
+                if not warmed.is_set():
+                    seed_times.append((time.perf_counter() - sent) * 1000)
                 extra_traces += len(batch)
 
         with closing(connect()) as client:
@@ -402,6 +423,7 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
         with closing(connect()) as client:
             initial_status = json.loads(call(client, "/api/system/status?light=true")[1])
             prior = initial_status["storageTiming"]
+            sample_blocks(client, "seeded", initial_status)
     trace_samples.clear()
     done = threading.Event()
     starts, completions = [], []
@@ -694,6 +716,22 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
         peak = rss.result()
     with closing(connect()) as client:
         state = json.loads(call(client, "/api/system/status")[1])
+        sample_blocks(client, "end", state)
+        if args.sample_blocks:
+            # Observe ordinary idle maintenance without forcing a checkpoint.
+            # Keep this cost out of search QPS and the timed write distribution.
+            stop_idle = threading.Event()
+            idle_rss = sampler.submit(sample, stop_idle)
+            try:
+                until = time.monotonic() + 15
+                quiet = state
+                while (quiet["logTiering"]["deferredMergeCycles"] and block_samples[-1]["walBytes"]
+                       and time.monotonic() < until):
+                    time.sleep(0.25)
+                    quiet = json.loads(call(client, "/api/system/status?light=true")[1])
+                sample_blocks(client, "idle", quiet)
+            finally:
+                stop_idle.set()
         if tier:
             lifecycle = state["logTiering"]
             print("Tier state", lifecycle, flush=True)
@@ -793,6 +831,13 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
                 # counts separately for the concurrent read/write interval.
                 result["fixed"]["auditSeparateDevice"] = args.audit_file.stat().st_dev != out.stat().st_dev
                 result["fixed"]["warmupMs"] = round((starts[0]-started)*1000-ready_ms, 2)
+                if seed_times:
+                    result["fixed"]["seedWrites"] = dict(summary(seed_times), maxMs=round(max(seed_times), 2))
+                if block_samples:
+                    result["idleSampleRssMiB"] = idle_rss.result()
+                    for block in block_samples:
+                        block["offsetMs"] = block.pop("observedMs")-wall[0]
+                    result["fixed"]["blockSamples"] = block_samples
                 result["fixed"]["beforeLoad"] = {k: prior[k] for k in
                     ("checkpoint", "writeRows", "commit") if k in prior}
                 result["fixed"]["writeStalls"] = stall_windows(
@@ -977,6 +1022,8 @@ def main():
                         help="Continuously write 8-span gzip traces alongside log ingestion")
     parser.add_argument("--large-vocabulary", action="store_true",
                         help="Use ApplicationLogSeed --large-vocabulary Chinese queries")
+    parser.add_argument("--sample-blocks", action="store_true",
+                        help="Sample embedded DuckDB block allocation at startup, every 30s, at end and after up to 15s idle")
     parser.add_argument("--fixed-seconds", type=int, default=0,
                         help="Roll a ten-hour window and issue paired batches on a fixed clock")
     parser.add_argument("--batch-hz", type=int, default=10, help="Fixed batches/s per stream")
@@ -1003,6 +1050,8 @@ def main():
         parser.error("--mixed-trace-ids needs a fixed run with a ten-hour application fixture")
     if not 0 <= args.trace_cache_kib <= 4096:
         parser.error("--trace-cache-kib must be between 0 and 4096")
+    if args.sample_blocks and not args.fixed_seconds:
+        parser.error("--sample-blocks needs --fixed-seconds")
     if args.aiops and not args.fixed_seconds:
         parser.error("--aiops needs --fixed-seconds")
     if args.max_archive_write_p95_ms is not None and (

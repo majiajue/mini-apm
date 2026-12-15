@@ -255,7 +255,7 @@ pub fn trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
 }
 
 fn indexed_trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
-    let mut spans=db.json(r#"
+    let mut statement = db.conn.prepare_cached(r#"
         WITH selected AS MATERIALIZED (
             SELECT * FROM spans WHERE trace_id=?
         )
@@ -264,7 +264,13 @@ fn indexed_trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
           startMicros:=start_micros,durationMicros:=duration_micros,error:=error,tags:=tags_json::JSON,
           root:=root_span_id,lang:=coalesce(p.language,'unknown')))::VARCHAR
         FROM selected s LEFT JOIN processes p ON p.service=s.service AND p.instance=s.instance
-        ORDER BY start_micros,s.service,s.instance,span_id"#,&[text(id)])?;
+        ORDER BY start_micros,s.service,s.instance,span_id"#)?;
+    let mut rows = statement.query([id])?;
+    let mut spans: Vec<Value> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let body: String = row.get(0)?;
+        spans.push(serde_json::from_str(&body).context("invalid trace detail")?);
+    }
     if spans.is_empty() {
         return Ok(None);
     }
@@ -662,6 +668,20 @@ pub fn events(db: Db<'_>, limit: i64) -> Result<Value> {
     Ok(json!({"events":db.json(
         "SELECT payload_json FROM events ORDER BY timestamp_ms DESC,event_id DESC LIMIT ?", &[int(limit.max(0))])?}))
 }
+pub fn database_blocks(db: Db<'_>) -> Result<Value> {
+    Ok(db.conn.query_row(
+        "SELECT block_size, total_blocks, used_blocks, free_blocks FROM pragma_database_size()
+         WHERE database_name = current_database()",
+        [],
+        |row| {
+            Ok(json!({
+                "blockSize":row.get::<_,i64>(0)?, "totalBlocks":row.get::<_,i64>(1)?,
+                "usedBlocks":row.get::<_,i64>(2)?, "freeBlocks":row.get::<_,i64>(3)?
+            }))
+        },
+    )?)
+}
+
 pub fn counts(db: Db<'_>) -> Result<Value> {
     Ok(db.json(r#"
         SELECT to_json(struct_pack(traces:=(SELECT count(DISTINCT trace_id) FROM traces),spans:=(SELECT count(*) FROM spans),

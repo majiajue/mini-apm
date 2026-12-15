@@ -32,6 +32,8 @@ enum Work {
 
 #[derive(Default)]
 pub struct Stats {
+    pub index_checkpoint: crate::timing::Timing,
+    pub index_probe_failures: AtomicU64,
     pub trace_cache: crate::trace_cache::TraceCache,
     pub empty_logs: crate::log_search::EmptyRanges,
     pub timing: Arc<crate::timing::Timings>,
@@ -295,6 +297,63 @@ impl Drop for Writer {
     }
 }
 
+// Cold ART loads arrive in bursts. Limit both the total probe count and
+// the window in which even a slow live batch can trigger a probe.
+struct IndexWarmup {
+    opened: Instant,
+    remaining: u8,
+    slow: Duration,
+    quick: u8,
+}
+
+impl IndexWarmup {
+    fn new(backend: &Backend, managed: bool) -> Self {
+        let large = managed
+            && matches!(
+                backend,
+                Backend::Embedded {
+                    memory: 192..=384,
+                    ..
+                }
+            )
+            && backend
+                .path()
+                .and_then(|p| p.metadata().ok())
+                .is_some_and(|m| m.len() >= 512 * 1024 * 1024);
+        Self {
+            opened: Instant::now(),
+            remaining: if large { 8 } else { 0 },
+            slow: Duration::ZERO,
+            quick: 0,
+        }
+    }
+
+    fn due(&mut self, cost: Duration, batches: u64, depth: u64) -> bool {
+        if self.remaining == 0 {
+            return false;
+        }
+        if batches >= 128 || self.opened.elapsed() >= Duration::from_secs(45) {
+            self.remaining = 0;
+            return false;
+        }
+        if cost >= Duration::from_millis(50) {
+            self.slow += cost;
+            self.quick = 0;
+        } else {
+            self.quick = self.quick.saturating_add(1);
+        }
+        // A small remainder after the last burst can otherwise stall the
+        // first steady-state checkpoint. Require a return to fast writes.
+        let tail = self.remaining < 8 && self.quick >= 4 && self.slow >= Duration::from_millis(180);
+        if depth != 0 || (!tail && self.slow < Duration::from_millis(750)) {
+            return false;
+        }
+        self.slow = Duration::ZERO;
+        self.remaining -= 1;
+        true
+    }
+}
+
 fn run(
     mut session: Session,
     recv: Receiver<Work>,
@@ -304,6 +363,7 @@ fn run(
     flush: Duration,
     small_managed: bool,
 ) {
+    let mut warmup = IndexWarmup::new(&session.backend, small_managed);
     let mut pending = None;
     while let Some(work) = pending.take().or_else(|| recv.recv().ok()) {
         match work {
@@ -397,9 +457,24 @@ fn run(
                     } else {
                         stats.trace_cache.changed(links.clone());
                     }
+                    let traces = links.clone().next().is_some();
                     stats.empty_logs.spans_changed(links);
                     if result.is_ok() && logs.peek().is_some() {
                         stats.empty_logs.committed(logs);
+                    }
+                    if traces
+                        && result.is_ok()
+                        && warmup.due(
+                            began.elapsed(),
+                            crate::load(&stats.telemetry_batches),
+                            crate::load(&stats.depth),
+                        )
+                        && crate::log_tiering::warm_indexes(db, stats).is_err()
+                    {
+                        // The batch committed. Disable optional maintenance on
+                        // error but never make the client replay a durable write.
+                        stats.index_probe_failures.fetch_add(1, Ordering::Relaxed);
+                        warmup.remaining = 0;
                     }
                     result
                 });
@@ -461,6 +536,35 @@ fn observe<T>(stats: &Stats, result: &Result<T>, writes: u64, telemetry: bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn index_warmup_bounds_bursts_and_skips_backlogs() {
+        let mut wave = IndexWarmup {
+            opened: Instant::now(),
+            remaining: 8,
+            slow: Duration::ZERO,
+            quick: 0,
+        };
+        let slow = Duration::from_millis(400);
+        let quick = Duration::from_millis(5);
+        assert!(!wave.due(slow, 0, 0));
+        assert!(!wave.due(slow, 1, 2));
+        assert!(wave.due(quick, 2, 0));
+        assert!(!wave.due(slow, 3, 0));
+        for i in 4..7 {
+            assert!(!wave.due(quick, i, 0));
+        }
+        assert!(wave.due(quick, 7, 0));
+        for i in 8..14 {
+            assert!(wave.due(slow * 2, i, 0));
+        }
+        assert!(!wave.due(slow * 2, 14, 0));
+        wave.remaining = 8;
+        assert!(!wave.due(slow * 2, 128, 0));
+        wave.remaining = 8;
+        wave.opened -= Duration::from_secs(46);
+        assert!(!wave.due(slow * 2, 0, 0));
+    }
 
     #[test]
     fn lost_internal_receiver_counts_only_the_committed_request() -> Result<()> {
