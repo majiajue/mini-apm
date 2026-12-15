@@ -28,10 +28,11 @@ def run(args):
     args.keep = False
     now = time.time_ns() // 1000000
 
-    def status(tenant="default"):
+    def status(tenant="default", light=False):
+        path = "/api/system/status" + ("?light=true" if light else "")
         with closing(connect()) as client:
             return json.loads(helpers["http_call"](
-                client, "GET", "/api/system/status", tokens[tenant]["query"], 200))
+                client, "GET", path, tokens[tenant]["query"], 200))
 
     def write(offset):
         batch = [dict(eventId=f"{i+1:064x}", level="INFO", service="checkout",
@@ -53,6 +54,7 @@ def run(args):
 
     first = args.output = root / "first"
     with helpers["collector"](args) as (proc, _, connect, _, tokens):
+        assert not status()["writerWarmup"]["parallel"]
         write(0)
         wait_for(lambda s: s["logTiering"]["lastWalBytes"] > 0)
         count = 96
@@ -67,23 +69,54 @@ def run(args):
                 break
             previous = current
         wait_for(lambda s: s["logTiering"]["checkpointWarmed"])
-        for _ in range(192):
-            write(count)
-            count += 96
-            s = status()
-            if s["walSizeBytes"] >= 20*1024**2 or s["storageTiming"]["checkpoint"]["count"]:
-                break
-        wait_for(lambda s: s["storageTiming"]["checkpoint"]["count"]
-                 > s["logTiering"]["checkpointFailures"])
-        assert not status("tenant-b")["storageTiming"]["checkpoint"]["count"]
+        deferred = 0
+        for cycle in range(args.cycles):
+            for _ in range(192):
+                write(count)
+                count += 96
+                s = status()
+                if (s["walSizeBytes"] >= (20 if cycle else 12)*1024**2
+                        or s["storageTiming"]["checkpoint"]["count"] > cycle):
+                    break
+            wait_for(lambda s: s["storageTiming"]["checkpoint"]["count"]
+                     > cycle + s["logTiering"]["checkpointFailures"])
+            tier = status()["logTiering"]
+            assert not tier["checkpointFailures"]
+            current = tier["deferredMergeCycles"]
+            assert current == deferred + 1
+            deferred = current
+            print("checkpoint", cycle+1, "deferred", deferred, flush=True)
+        # Leave a short WAL. Only the idle catch-up can checkpoint it.
+        write(count)
+        count += 96
+        wait_for(lambda s: s["logTiering"]["deferredMergeCycles"] == 0)
+        current = status()
+        assert current["storageTiming"]["checkpoint"]["count"] > args.cycles
+        assert not current["logTiering"]["checkpointFailures"]
+        assert "writeStalls" not in status(light=True)
+        assert set(current["writeStalls"]) == {"writeRows", "commit", "checkpoint"}
+        for stage, events in current["writeStalls"].items():
+            assert len(events) == min(64, current["storageTiming"][stage]["over20ms"])
+            assert all(set(e) == {"elapsedUs", "endMs"} and e["elapsedUs"] >= 20000
+                       and e["endMs"] > 0 for e in events)
+        other = status("tenant-b")
+        assert not other["storageTiming"]["checkpoint"]["count"]
+        assert not any(other["writeStalls"].values())
         # The final acknowledged batch must be recovered from the WAL.
         write(count)
         assert status()["walSizeBytes"] > 0
         proc.kill()
         proc.wait(timeout=10)
+    # Rebuild both indexes on recovery, including rows replayed from the WAL.
+    os.environ["MINI_LOG_HINT_HOURS"] = "2"
     args.output = root / "recovered"
     with helpers["collector"](args, seed=first) as (_, _, connect, _, tokens):
-        assert status()["counts"]["applicationLogs"] == count+96
+        recovered = status()
+        assert recovered["writerWarmup"]["parallel"]
+        assert recovered["writerWarmup"]["elapsedMs"] >= 0
+        assert recovered["counts"]["applicationLogs"] == count+96
+        assert not any(recovered["writeStalls"].values())
+        write(0)
         write(count)
         assert status()["counts"]["applicationLogs"] == count+96
         assert status("tenant-b")["counts"]["applicationLogs"] == 0
@@ -94,4 +127,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--cycles", type=int, choices=range(1, 9), default=1,
+                        help="Background checkpoints to exercise before the crash")
     run(parser.parse_args())

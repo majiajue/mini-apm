@@ -32,6 +32,7 @@ enum Work {
 
 #[derive(Default)]
 pub struct Stats {
+    pub trace_cache: crate::trace_cache::TraceCache,
     pub empty_logs: crate::log_search::EmptyRanges,
     pub timing: Arc<crate::timing::Timings>,
     pub committed_without_receiver: AtomicU64,
@@ -67,6 +68,8 @@ pub struct Writer {
     pub batch: usize,
     pub flush: usize,
     pub small_managed: bool,
+    pub parallel_warmup: bool,
+    pub warmup_ms: u64,
     timeout: Duration,
 }
 
@@ -96,7 +99,16 @@ impl Writer {
                 }
             );
         let mut session = Session::new(backend);
-        let direct = session.run(|db| {
+        let parallel = managed
+            && matches!(
+                session.backend,
+                Backend::Embedded {
+                    memory: 192..,
+                    threads: 2..,
+                    ..
+                }
+            );
+        let keys = session.run(|db| {
             db.initialize()?;
             if small_managed {
                 db.exec(NORMAL_CHECKPOINT)?;
@@ -105,16 +117,16 @@ impl Writer {
                          SET max_vacuum_tasks=1",
                 )?;
             }
-            let layout = ingest::init_writer(db, managed)?;
+            let keys = crate::log_keys::Keys::prepare(db, managed)?;
             // Schema upgrades and log table conversion can leave a large
             // first checkpoint. Finish it before accepting telemetry, while
             // this tenant still has only one open connection.
             if small_managed {
                 db.exec("CHECKPOINT")?;
             }
-            Ok(layout)
+            Ok(keys)
         })?;
-        let reader = session.reader()?;
+        let mut reader = session.reader()?;
         let capacity = crate::setting("MINI_ALERT_QUEUE_CAPACITY", 8, 0, 256)?;
         let alerts = if capacity > 0 && !session.backend.remote() {
             Some(AlertQueue::new(session.reader()?, capacity))
@@ -124,6 +136,11 @@ impl Writer {
         let connections = session.opened.clone();
         let (send, recv) = mpsc::sync_channel(limit);
         let stats = Arc::new(Stats {
+            trace_cache: crate::trace_cache::TraceCache::new(if session.backend.remote() {
+                0
+            } else {
+                crate::setting("MINI_TRACE_CACHE_KIB", 1024, 0, 4096)? * 1024
+            }),
             empty_logs: crate::log_search::EmptyRanges::new(archive),
             ..Stats::default()
         });
@@ -134,9 +151,30 @@ impl Writer {
                 .set_budget(crate::setting("MINI_LOG_PAGE_CACHE_KIB", 4096, 0, 16384)? * 1024);
         }
         let hours = crate::setting("MINI_LOG_HINT_HOURS", 0, 0, 24)?;
-        if hours > 0 {
-            session.run(|db| stats.empty_logs.warm(db, hours))?;
-        }
+        // The table layout is now final and intake has not started. Overlap
+        // independent event-ID and message scans using the existing reader.
+        // Join before exposing the writer or publishing either index.
+        let parallel_warmup = parallel && hours > 0 && !keys.indexed();
+        let start = Instant::now();
+        let direct = if parallel_warmup {
+            std::thread::scope(|scope| -> Result<_> {
+                let hints = std::thread::Builder::new()
+                    .name("mini-apm-log-warm".into())
+                    .spawn_scoped(scope, || reader.run(|db| stats.empty_logs.warm(db, hours)))?;
+                let layout = session.run(|db| ingest::init_writer(db, keys));
+                hints
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("log summary worker failed"))??;
+                layout
+            })?
+        } else {
+            let layout = session.run(|db| ingest::init_writer(db, keys))?;
+            if hours > 0 {
+                session.run(|db| stats.empty_logs.warm(db, hours))?;
+            }
+            layout
+        };
+        let warmup_ms = start.elapsed().as_millis() as u64;
         let worker_stats = stats.clone();
         let worker = std::thread::Builder::new()
             .name("mini-apm-writer".into())
@@ -164,6 +202,8 @@ impl Writer {
                 batch,
                 flush,
                 small_managed,
+                parallel_warmup,
+                warmup_ms,
                 timeout,
             },
             reader,
@@ -270,6 +310,7 @@ fn run(
             Work::Action(action, reply) => {
                 stats.depth.fetch_sub(1, Ordering::Relaxed);
                 let result = session.run(|db| db.transaction(action));
+                stats.trace_cache.clear();
                 stats.empty_logs.clear_pages();
                 observe(stats, &result, 1, false);
                 let _ = reply.send(result);
@@ -343,9 +384,19 @@ fn run(
                                 .map(move |row| (kind, row))
                         })
                         .peekable();
+                    // Trace detail joins process language. Process registrations
+                    // and OTLP metrics can introduce or change that metadata.
+                    let refresh_languages = items
+                        .clone()
+                        .any(|(kind, _)| matches!(kind, Kind::Process | Kind::OtlpMetric));
                     let result = ingest::write(db, items, &mut direct, &mut mode, &stats.timing);
                     // Invalidate prior misses and overlapping in-flight scans
                     // before releasing the write acknowledgement.
+                    if refresh_languages {
+                        stats.trace_cache.clear();
+                    } else {
+                        stats.trace_cache.changed(links.clone());
+                    }
                     stats.empty_logs.spans_changed(links);
                     if result.is_ok() && logs.peek().is_some() {
                         stats.empty_logs.committed(logs);
@@ -421,7 +472,7 @@ mod tests {
         });
         let direct = session.run(|db| {
             db.initialize()?;
-            ingest::init_writer(db, false)
+            ingest::init_writer(db, crate::log_keys::Keys::prepare(db, false)?)
         })?;
         let stats = Stats::default();
         let (send, recv) = mpsc::sync_channel(2);

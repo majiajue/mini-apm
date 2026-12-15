@@ -63,11 +63,53 @@ impl Timing {
     }
 }
 
+// Keep only timings, never IDs, query text or payloads. The light status
+// path still reads just the aggregate counters.
+const HISTORY: usize = 64;
+#[derive(Default)]
+pub struct WriteTiming {
+    total: Timing,
+    stalls: Mutex<std::collections::VecDeque<(i64, u64)>>,
+}
+
+impl WriteTiming {
+    pub fn measure<T>(&self, work: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = work();
+        self.record(start.elapsed());
+        result
+    }
+    fn record(&self, elapsed: Duration) {
+        self.total.record(elapsed);
+        if elapsed >= Duration::from_millis(20) {
+            let mut recent = self.stalls.lock().unwrap_or_else(|e| e.into_inner());
+            if recent.len() == HISTORY {
+                recent.pop_front();
+            }
+            recent.push_back((crate::now(), elapsed.as_micros() as u64));
+        }
+    }
+    fn history(&self) -> Vec<Value> {
+        let entries = self
+            .stalls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        entries
+            .into_iter()
+            .map(|(at, us)| json!({"endMs":at,"elapsedUs":us}))
+            .collect()
+    }
+    fn status(&self) -> Value {
+        self.total.status()
+    }
+}
+
 #[derive(Default)]
 pub struct Timings {
-    pub write_rows: Timing,
-    pub commit: Timing,
-    pub checkpoint: Timing,
+    pub write_rows: WriteTiming,
+    pub commit: WriteTiming,
+    pub checkpoint: WriteTiming,
     pub query_wait: Timing,
     pub query_run: Timing,
     pub audit_wait: Timing,
@@ -77,6 +119,10 @@ pub struct Timings {
 }
 
 impl Timings {
+    pub fn write_stalls(&self) -> Value {
+        json!({"writeRows":self.write_rows.history(), "commit":self.commit.history(),
+               "checkpoint":self.checkpoint.history()})
+    }
     pub fn status(&self) -> Value {
         json!({"slowThresholdUs":SLOW_US,
             "writeRows":self.write_rows.status(), "commit":self.commit.status(),"checkpoint":self.checkpoint.status(),
@@ -89,6 +135,20 @@ impl Timings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_recent_write_stalls_are_retained() {
+        let stage = WriteTiming::default();
+        stage.record(Duration::from_micros(19_999));
+        assert!(stage.history().is_empty());
+        for i in 0..=HISTORY {
+            stage.record(Duration::from_micros(20_000 + i as u64));
+        }
+        let entries = stage.history();
+        assert_eq!(entries.len(), HISTORY);
+        assert_eq!(entries[0]["elapsedUs"], 20_001);
+        assert_eq!(stage.status()["over20ms"], HISTORY + 1);
+    }
 
     #[test]
     fn slow_threshold_and_peak_are_independent_of_last_sample() {

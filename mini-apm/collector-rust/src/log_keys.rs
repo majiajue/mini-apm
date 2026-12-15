@@ -45,7 +45,14 @@ impl Keys {
                 db.exec("DROP TABLE application_logs; ALTER TABLE tiered_log_copy RENAME TO application_logs")
             })?;
         }
-        let mut keys = Self(vec![0; 1 << 21]);
+        Ok(Self(vec![0; 1 << 21]))
+    }
+
+    // The conversion above must commit before another reader starts scanning.
+    pub fn populate(mut self, db: Db<'_>) -> Result<Self> {
+        if self.indexed() {
+            return Ok(self);
+        }
         let mut stmt = db.conn.prepare("SELECT event_id FROM application_logs")?;
         for batch in stmt.stream_arrow([])? {
             let batch = batch?;
@@ -55,10 +62,10 @@ impl Keys {
                 .downcast_ref::<StringArray>()
                 .context("expected event IDs")?;
             for i in 0..batch.num_rows() {
-                keys.record(ids.value(i));
+                self.record(ids.value(i));
             }
         }
-        Ok(keys)
+        Ok(self)
     }
     pub fn indexed(&self) -> bool {
         self.0.is_empty()

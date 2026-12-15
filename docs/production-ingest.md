@@ -124,12 +124,15 @@ Rust 内嵌模式每租户默认增加一个连接，供自动和人工评估、
 | --- | --- |
 | `writeRows` | 遥测事务开始后处理数据行，包含直接追加或临时表检查。回退重试会再计一次 |
 | `commit` | 每次实际执行 COMMIT 的耗时，包含返回错误的尝试 |
+| `checkpoint` | 后台普通 CHECKPOINT 尝试，包含同次设置调整，不含启动和自动检查点 |
 | `queryWait` | 进入查询准入到阻塞任务开始，包含等待读连接和线程。未开始的查询不计入 |
 | `queryRun` | 从读会话执行到生成响应，包含结果转换，不含 HTTP 传输 |
 | `auditWait` | 审计记录入队到专用线程开始处理 |
 | `auditWrite` | 每条记录所在批次的执行耗时，含按需同步。仅确定租户的请求计入租户审计耗时 |
 | `auditAppend` | 实际的文件追加操作，每次最多合并 32 条同租户已就绪查询。合并后计数可低于 `auditWrite` |
 | `auditSync` | 登录和管理等需同步的记录调用 `sync_data` 的耗时，管理意图同步成功后才执行操作 |
+
+内嵌库的完整状态 `GET /api/system/status` 还返回 `writeStalls`。按租户为 `writeRows`、`commit`、`checkpoint` 各保留最近 64 条耗时至少 20 ms 的记录。每条只有结束时刻 `endMs`（Unix 毫秒）及耗时 `elapsedUs`（微秒）。记录随进程重启清空，轻量查询不会复制这三组样本。若对应阶段的 `over20ms` 大于样本数，早期记录已被覆盖。可用结束时刻减去耗时估算与慢写的重叠区间。仅靠重叠无法判定阻塞来源。
 
 各阶段从进程启动起独立累计。`over20ms` 记录耗时达到 20 ms 的次数，`lastStallMs` 记录最近一次发生时间。用 `count` 看完成次数，`lastUs`、`maxUs` 看最近耗时和峰值（微秒），`maxAtMs` 看峰值结束时间。耗时达到 `slowThresholdUs`（1 秒）就累计到 `slowCount`。`lastSlowAtMs` 为最近一次慢操作结束时间。时间戳为 Unix 毫秒，0 表示暂无记录。阶段峰值可能来自不同请求，不能相加。轻量查询跳过数据库，仍等待自身审计确认，当前请求的审计耗时要到后续采样才能看到。
 
@@ -823,15 +826,19 @@ export MINI_LOG_HINT_HOURS=12
 - `MINI_LOG_HOT_HOURS` 默认 0，仅挂载。设为 1–87600 时启用托管。首次启动前停写并备份库，预留复制日志表、WAL 和临时文件的空间。第一次启动会在事务内转换表并校验行数，期间尚未就绪。转换后使用单写线程、每租户 16 MiB 过滤器和批量精确 ID 核查。过滤器饱和会增加复查，重启会重建。取消托管不会自动恢复主键，仍需挂载原目录才能查冷数据。回退到旧二进制前须恢复兼容备份。
 - `MINI_LOG_RETENTION_HOURS` 是冷热合计时长。默认 0 永久保留。非零必须大于正的热窗口且不超过 87600。如热窗口 24、总窗口 720，则早于当前 UTC 整点减 720 小时的托管分区会被物理删除，过期迟到数据也会清除。缩短前先检查备份。托管时通用 `MINI_RETENTION_HOURS` 和手工 purge 跳过该表，其他表策略不变。关闭托管前检查通用清理配置。
 - 每隔 `MINI_LOG_TIER_INTERVAL_SECONDS`（1–86400，默认 60）检查一次，跨租户串行，每轮最多从热库处理最旧的一个小时，积压需多轮。迟到行与已有小时合并后发布新版本。先同步并核对 Parquet，再发布清单，最后提交热库删除。中断可能留下重叠副本或未引用的文件，重叠结果按不可变 ID 去重。请保留原文件排查，勿手工改写托管清单。DuckDB 删除行后文件大小可能不会立即缩小。
+- 对单租户预算 192 至 384 MB 的托管库，开启归档让行且导出时有持续写入时，至少 524288 条的小时分区可拆成最多 8 次热表清理事务。Parquet 和清单仍一次发布整小时。观察 `logTiering.lastMove` 中的 `deleteCommits`（实际清理事务数）、`commitUs`（提交总耗时）、`maxCommitUs`（单次提交最大耗时）。如有迟到日志，`deferredRows` 记录仍保留在热表、等待下轮合并的原有行数，暂不计入 `movedRows`。检查其是否持续增长，并留足冷热重叠的磁盘空间。相同时间戳的密集写入仍可能集中在一个事务。
 - 带租户查询凭据查看 `GET /api/system/status?light=true`。在 `logTiering` 中检查 `mode`、`running`、`lastOk`、`startedMs`、`finishedMs`、`failures`、`refreshes`、`movedRows` 和 `expiredRows`。累计数从本次进程启动时算起，迁移量含重放行。清单和文件大小校验不能防篡改。大分区、空间不足或清单接近 4 MiB 时应留意失败计数。
 
 #### 归档限速和存储视图
 
 - `MINI_LOG_YIELD_MS` 默认 60，允许 0–500。正值时每小时按待合并行数每 8.5 万条规划一个等时长分片，最多 12 片。遇到数据倾斜或分片数上限时，单片可能超过 8.5 万行。片间及删除前检查当前租户压力。日志或普通读准入出现排队时，按上个分片耗时休眠一至三个配置周期，首片按一个周期，删除前参考最慢片。近期审计执行停顿、链路活跃或写队列非空时以 5 ms 间隔复查，链路查询耗时达到半个周期（最低 1 ms）时，还会等到最近一次慢查询结束后两个周期再继续，合计单次等待约以四个周期为限。可在 `logTiering.traceYields` 查看因慢查询或审计停顿延长让行的次数。`lastMove.syncUs` 与 `lastMove.maxSyncUs` 分别是本次归档各 Parquet 文件同步的累计值和最大值，单位为微秒，已计入导出耗时。设为 0 时后续写回单文件且不主动等待。该设置不限制每秒字节数。旧版收集端不能识别多文件小时，回退前须恢复兼容的热库及归档快照。
-- 单租户内嵌预算在 1 至 384 MB 且开启自动分层时，写入布局初始化后先完成一次检查点再提供服务，启动耗时可能增加。初始自动检查点阈值为 4 MiB。单租户 192 至 384 MB 时，首次观察到 WAL 回落或大批删除前改为 32 MiB 兜底，后台在 WAL 达到 20 MiB 且写线程空闲时尝试检查点。更小预算仅在大批删除时临时提高阈值。持续上报时，归档发布后在提交前额外让行，等待预算为两倍 `MINI_LOG_YIELD_MS`，上限 120 ms。设为 0 可关闭让行，WAL 调整仍然生效。这段让行单独计入 `logTiering.lastMove.commitYieldUs`，不计入分片让行的 `delayedMs`。详见[批量写入与滚动时间窗口](design.md#11717-批量写入与滚动时间窗口)。
+- 开启自动分层和 `MINI_LOG_HINT_HOURS` 后，每租户至少分到 192 MB 和两个 DuckDB 线程时，启动期间用现有读连接并行构建正文摘要与事件 ID 过滤器。完整的 `/api/system/status` 可查 `writerWarmup.parallel` 和 `writerWarmup.elapsedMs`。启动线程在开始接收请求前退出，额外的并发扫描可能增加启动期内存占用。低预算或单线程时顺序构建。
+- 单租户内嵌预算在 1 至 384 MB 且开启自动分层时，完成热表转换后先执行一次检查点再加载事件 ID，启动耗时可能增加。初始自动检查点阈值为 4 MiB。单租户 192 至 384 MB 时，首次观察到 WAL 回落或大批删除前改为 32 MiB 兜底，后台在 WAL 达到 12 MiB、写线程空闲且队列为空时尝试检查点。相邻常规检查点间隔至少 60 秒，WAL 达到 20 MiB 可提前触发。更小预算仅在大批删除时临时提高阈值。持续上报时，归档发布后在提交前额外让行，等待预算为两倍 `MINI_LOG_YIELD_MS`，上限 120 ms。设为 0 可关闭让行，WAL 调整仍然生效。这段让行单独计入 `logTiering.lastMove.commitYieldUs`，不计入分片让行的 `delayedMs`。详见[批量写入与滚动时间窗口](design.md#11717-批量写入与滚动时间窗口)。
+- `logTiering.deferredMergeCycles` 记录持续写入期间推迟行组合并的后台检查点次数。连续 5 秒未观察到新遥测批次且 WAL 非空时，可跳过间隔和大小条件，用常规合并设置再做一次检查点，成功后计数归零。无空档时，磁盘碎片可能积累。监控数据库大小和文件系统余量，另行评估低峰期合并停顿。
 - `GET /api/system/status?light=true` 的 `logTiering` 增加 `paused`、`yieldMs`、`yieldCount`、`delayedMs`、`activeHour`、`completedSlices` 和 `totalSlices`。进度表示当前 UTC 小时写完的分片数，核对、发布和热库提交成功后才累计 `movedRows`。让行次数和时间从进程启动开始累加。额外等待时如观察到慢链路、审计停顿或写入压力，分别累计到 `traceYields`、`auditYields` 和 `writeYields`，同一次等待可命中多项。归档与上报共用数据库资源，遇到压力时积压可能增加。
 - 在 [7072 系统与存储](https://127.0.0.1:7072/?lang=zh-CN#system) 查看。完整接口 `GET /api/system/status?storage=true` 返回 `logStorage`。热库为应用日志表已落盘块的去重估算，未计内存增量、索引和溢出块，顶部数据库大小包含其他表。冷库使用清单文件实际大小，不含未发布文件。横条按行数显示，重叠时不能视为唯一行数。压缩节省比例按最新分区中最多 12 个文件的列块计算，等于 1 减压缩后字节与未压缩字节之比。该数值不代表整库节省率。自动模式每秒检查进度，只读模式每 10 秒刷新状态。配置在启动时生效，页面仅展示策略。
 - `MINI_LOG_HINT_HOURS` 启用时增加相邻汉字倒排。精确表最多 8192 个汉字对，超出时按需分配两组固定槽位。12 和 24 小时覆盖的倒排位图上限分别为 1.5 MiB 和 3 MiB，另有词项表及原小时摘要开销。查看 `emptyLogRanges.summary.hanTerms`（精确词项数）、`postingBytes`（全部倒排位图）、`overflowBytes`（其中的散列位图）和 `prunedMinutes`。候选必须通过原文检查。外部清单切换后旧摘要停止生效，需重启预热。
+- `MINI_TRACE_CACHE_KIB` 设置单租户内嵌链路详情的响应正文预算，默认 1024，范围 0–4096，0 关闭。每条最多 64 KiB，最多 256 条，连续 10 秒未访问后不可复用，命中会重新计时。此预算不含键、容器和在途响应。查询 `/api/system/status?light=true` 中的 `traceDetailCache`，对比 `hits`、`misses` 的增量，查看 `entries`、`bytes`、`budgetBytes` 和 `ttlMs`。条目按访问检查过期，闲置条目可能仍占预算。关闭时和 Quack 模式均绕过缓存，计数不增加。缓存命中仍计入准入和审计，不计入数据库查询耗时。
 - 每个租户的 `traceReservedReaders` 显示预留数。内嵌模式至少两条读连接时预留一条，链路列表、详情和相关节点查询使用 `traceAdmission`。单连接场景和 Quack 共用普通队列。执行线程、磁盘和引擎内存仍然共享。
 
 在 `mini-apm/` 下使用已打包的 `BINARY` 复测，选择距离下一整点足够远的时间开始，避免压测跨整点额外触发一轮。测试仅操作新建的临时库。
@@ -939,8 +946,12 @@ python3 scripts/check-anomalies.py --binary "$bin" --seed 2718 --mild --output "
 python3 scripts/check-anomalies.py --binary "$bin" --seed 98747 --mild --output "$out/unseen"
 python3 scripts/check-anomalies.py --binary "$bin" --periodic --output "$out/periodic"
 python3 scripts/check-anomalies.py --binary "$bin" --cross-service --output "$out/cross"
+# 需要 Java 17 及 collector/target/lib 中的 DuckDB JDBC，仅使用新建的测试目录
+python3 scripts/check-log-lifecycle.py --binary "$bin" --output "$out/split-cleanup" --split-cleanup
 # 仅强制结束脚本自身启动的隔离测试收集端，使用全新输出目录。
 python3 scripts/check-checkpoint-recovery.py --binary "$bin" --output "$out/recovery"
+# 可选，连续 8 轮写入验证推迟行组合并、空闲恢复、崩溃重放和并行预热后的去重
+python3 scripts/check-checkpoint-recovery.py --binary "$bin" --output "$out/recovery8" --cycles 8
 ```
 
 常规和弱异常回放各有 4 个服务，每项指标含 684 个正常分钟和 36 个异常分钟。`falseFireMinutes` 是正常分钟里满足触发条件的个数，`detectedIncidents` 按每段连续 3 分钟的注入故障计数，每段至少一个触发点就计入。两者都在事件去重和通知静默之前统计。周期场景另测 10 分钟的固定业务峰值，在第四天的峰值中间加入 3 分钟故障。
@@ -955,6 +966,15 @@ python3 scripts/benchmark-log-search.py --binary "$bin" --fixture "$work/rich.du
 ```
 
 长测可改用 `--fixed-seconds 600 --tier-interval 165 --max-archive-write-p95-ms 100 --max-write-p99-ms 100 --max-rss-mib 500`。两条写入流分别检查从计划发送到回执的全程 P99，达到限值就返回失败。默认将审计记录保存在新输出目录。可加 `--audit-dir /mnt/audit/new-test-dir`，让脚本在另一块盘上新建仅当前用户可读写的目录，仍校验审计内容。查看 `fixed.phaseTiming` 获取负载阶段耗时与停顿计数增量，`fixed.storageTiming` 包含预热。`fixed.checkpointSamples` 记录轮询首次观察到的后台检查点完成时间偏移和耗时，轮询间隔内可能漏掉中间事件。`fixed.auditSeparateDevice` 仅比较文件系统设备号，实际物理隔离需核对挂载关系。
+
+报告中 `readyMs` 是等待服务就绪的时间，`writerWarmup` 是其中的写入布局及索引初始化，`fixed.warmupMs` 是就绪后到正式负载前的校验与预置数据耗时。`--max-rss-mib` 检查 `startupSampleRssMiB`、`warmupSampleRssMiB` 和 `peakRssMiB` 的最大值。每轮采样后等待 100 ms，短峰仍可能漏采。固定速率双路写入且有归档时，`worstBatch` 分别记录最慢日志和 Span 批次相对负载起点的计划发送时间、回执时间及按计划发送时间划分的归档阶段。将时间区间与 `fixed.writeStalls` 对照可定位重叠停顿，重叠本身不能证明因果。
+
+对比链路详情性能时，在 10 小时的 ApplicationLogSeed 固定速率测试中加上 `--mixed-trace-ids`，分别设置 `--trace-cache-kib 0` 和 `--trace-cache-kib 1024`。采样线程交替请求预热日志页中的链路和从百万条夹具中按互质步长选出的链路。`traceGroups.repeat` 与 `traceGroups.distinct` 分别记录两组的全程和归档窗口分位数。这是访问模式分组，实际命中与未命中计数见 `traceDetailCache`，压测脚本已扣除预热。不开启混合选项时沿用重复访问模式。
+
+对短时延迟有要求时，加上 `--max-minute-write-p99-ms 100 --max-archive-write-p99-ms 100`。前者检查从压测开始划分的每 60 秒及最后不足一分钟的窗口，后者合并全部归档窗口。日志和 Span 两路独立判定，任一路缺少样本或 P99 达到限值均失败。先写出 `result.json` 再判断门限。小窗口的 P99 可能就是最大值，解读时同时查看样本量。
+
+- `fixed.warmupMs` 从服务就绪算到并发压测开始，含功能检查和可选异常检测数据准备。`fixed.beforeLoad` 是开始前的存储阶段累计值。
+- `fixed.writeStalls` 来自同机完整状态。负的 `endOffsetMs` 表示在并发阶段开始前已结束。每次后台检查点还按计划发出时刻落在该区间的样本，分别统计 `logs` 和 `spans` 的端到端延迟。时间戳精度为毫秒，系统时钟跳变会影响对齐。旧版收集端缺少明细时该对象为空。
 
 生产部署希望隔离审计时，使用 `MINI_AUDIT_LOG` 指向独立持久卷的 JSONL 文件。改路径前须核对归档器源路径与已有断点，保留旧审计文件，完成旧文件的归档校验。压测使用的临时目录仅供隔离测试。
 

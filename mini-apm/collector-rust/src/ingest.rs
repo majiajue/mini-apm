@@ -304,8 +304,8 @@ pub struct Layout {
     logs: crate::log_keys::Keys,
 }
 
-pub fn init_writer(db: Db<'_>, managed: bool) -> Result<Layout> {
-    let logs = crate::log_keys::Keys::prepare(db, managed)?;
+pub fn init_writer(db: Db<'_>, keys: crate::log_keys::Keys) -> Result<Layout> {
+    let logs = keys.populate(db)?;
     if db.remote {
         return Ok(Layout {
             direct: false,
@@ -939,7 +939,7 @@ mod tests {
             remote: false,
         };
         db.initialize()?;
-        let mut layout = init_writer(db, true)?;
+        let mut layout = init_writer(db, crate::log_keys::Keys::prepare(db, true)?)?;
         let timing = crate::timing::Timings::default();
         let mut mode = TraceWrite::Staged;
         let mut submit = |times: &[i64]| {
@@ -995,7 +995,7 @@ mod tests {
                      DROP TABLE {missing}; ALTER TABLE old_rows RENAME TO {missing}"
                 ))?;
             }
-            let mut layout = init_writer(db, false)?;
+            let mut layout = init_writer(db, crate::log_keys::Keys::prepare(db, false)?)?;
             let direct = layout.direct;
             assert_eq!(direct, missing == "neither");
             let node = json!({"service":"demo","instance":"a","traceId":"t","rootSpanId":"s",

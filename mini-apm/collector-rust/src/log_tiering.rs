@@ -1,5 +1,5 @@
-//! One complete UTC hour per tick. DuckDB owns the snapshot, the manifest
-//! is durable before the hot deletion commits. An interrupted move can leave
+//! Publish at most one UTC hour per tick. The manifest is durable before
+//! any hot deletion commits. An interrupted move can leave
 //! overlap, which search and the next merge both handle by event_id.
 use crate::{
     db::{Db, Session},
@@ -29,12 +29,107 @@ struct MoveTiming {
     publish_us: u64,
     commit_yield_us: u64,
     commit_us: u64,
+    max_commit_us: u64,
+    delete_commits: u64,
+    deferred_rows: u64,
     wal_before: u64,
     wal_after: u64,
     checkpoint_mib: u64,
     max_slice_us: u64,
     max_sync_us: u64,
     sync_us: u64,
+}
+
+impl MoveTiming {
+    fn committed(&mut self, start: Instant) {
+        let us = start.elapsed().as_micros() as u64;
+        self.commit_us += us;
+        self.max_commit_us = self.max_commit_us.max(us);
+        self.delete_commits += 1;
+    }
+}
+
+// All ranges refer to the same export snapshot. Do not carry DuckDB rowids
+// across commits: a checkpoint can move rows. Bound the number of ranges
+// even when an hour is very dense; equal timestamps stay together.
+struct Cleanup {
+    predicate: String,
+    rows: i64,
+}
+
+fn row_count(db: Db<'_>, predicate: &str) -> Result<i64> {
+    Ok(db.conn.query_row(
+        &format!("SELECT count(*) FROM application_logs WHERE {predicate}"),
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn cleanup_plan(db: Db<'_>, predicate: String, rows: i64, split: bool) -> Result<Vec<Cleanup>> {
+    // At ~8 WAL bytes per row this targets about 2.7 MiB per commit
+    // for evenly distributed timestamps. It is not a hard size limit.
+    if !split || rows < 524_288 {
+        return Ok(vec![Cleanup { predicate, rows }]);
+    }
+    let (first, last): (i64, i64) = db.conn.query_row(
+        &format!(
+            "SELECT min(timestamp_ms),max(timestamp_ms) FROM application_logs WHERE {predicate}"
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let count = ((rows - 1) / 350_000 + 1).min(8);
+    let edge = |i: i64| first + (last - first + 1) * i / count;
+    let mut plan = Vec::new();
+    let mut remaining = rows;
+    for i in 0..count {
+        let predicate = format!(
+            "timestamp_ms >= {} AND timestamp_ms < {}",
+            edge(i),
+            edge(i + 1)
+        );
+        let rows = if i + 1 == count {
+            remaining
+        } else {
+            row_count(db, &predicate)?
+        };
+        if rows > 0 {
+            plan.push(Cleanup { predicate, rows });
+            remaining -= rows;
+        }
+    }
+    ensure!(
+        remaining == 0 && !plan.is_empty(),
+        "invalid archive cleanup plan"
+    );
+    Ok(plan)
+}
+
+impl Cleanup {
+    fn delete(&self, db: Db<'_>, timing: &mut MoveTiming) -> Result<()> {
+        let start = Instant::now();
+        let deleted = db.update(
+            &format!("DELETE FROM application_logs WHERE {}", self.predicate),
+            &[],
+        )?;
+        timing.delete_us += start.elapsed().as_micros() as u64;
+        ensure!(deleted as i64 == self.rows, "hot row count changed");
+        Ok(())
+    }
+
+    // Managed logs are append-only outside this maintenance lock. Purge
+    // skips the table. Recheck in the same transaction as DELETE: extra
+    // rows mean late arrivals, so keep the entire range for the next merge.
+    fn delete_if_unchanged(&self, db: Db<'_>, timing: &mut MoveTiming) -> Result<bool> {
+        let current = row_count(db, &self.predicate)?;
+        ensure!(current >= self.rows, "managed log rows disappeared");
+        if current > self.rows {
+            timing.deferred_rows += self.rows as u64;
+            return Ok(false);
+        }
+        self.delete(db, timing)?;
+        Ok(true)
+    }
 }
 
 #[derive(Default)]
@@ -58,6 +153,10 @@ struct Stats {
     last_slow_trace: Option<Instant>,
     checkpoint_failures: u64,
     last_wal: u64,
+    last_batches: u64,
+    last_ingest: Option<Instant>,
+    last_checkpoint: Option<Instant>,
+    deferred_merges: u64,
     warmed: bool,
     trace_yields: u64,
     audit_yields: u64,
@@ -77,7 +176,11 @@ pub struct Tiering {
 const MIB: u64 = 1024 * 1024;
 // Leave room for a million-row delete plus telemetry during the export.
 // Smaller budgets retain the original 4 MiB automatic checkpoint cycle.
-const BACKGROUND_WAL: u64 = 20 * MIB;
+const BACKGROUND_WAL: u64 = 12 * MIB;
+// A large archive delete can put two checkpoints almost back-to-back.
+// Let a modest WAL grow for a minute, retaining the old trigger as a bypass.
+const URGENT_WAL: u64 = 20 * MIB;
+const CHECKPOINT_SPACING: Duration = Duration::from_secs(60);
 const FALLBACK_MIB: u64 = 32;
 
 pub fn background_enabled(app: &crate::Collector) -> bool {
@@ -120,6 +223,42 @@ pub fn restore_checkpoint(session: &mut Session, stats: &crate::writer::Stats) {
     {
         stats.checkpoint_raised.store(false, Ordering::Relaxed);
     }
+}
+
+// Rewriting partial row groups can block all commits for seconds. A fixed
+// checkpoint count cannot tell us when the writer has actually gone quiet.
+const MERGE_IDLE: Duration = Duration::from_secs(5);
+
+impl Stats {
+    fn checkpoint_plan(&mut self, now: Instant, batches: u64, wal: u64) -> (bool, bool) {
+        if self.last_batches != batches {
+            self.last_batches = batches;
+            self.last_ingest = Some(now);
+        }
+        let busy = self
+            .last_ingest
+            .is_some_and(|t| now.duration_since(t) < MERGE_IDLE);
+        // Offer one ordinary checkpoint after a burst even for a short WAL.
+        // A no-op with no WAL cannot do useful work. Wait for new changes.
+        let catch_up = !busy && self.deferred_merges > 0 && wal > 0;
+        let spaced = self
+            .last_checkpoint
+            .is_none_or(|t| now.duration_since(t) >= CHECKPOINT_SPACING);
+        (
+            wal >= URGENT_WAL || (wal >= BACKGROUND_WAL && spaced) || catch_up,
+            busy,
+        )
+    }
+}
+
+fn checkpoint_db(db: Db<'_>, defer: bool) -> Result<()> {
+    if !defer {
+        return db.exec("CHECKPOINT");
+    }
+    db.exec("SET max_vacuum_tasks=0")?;
+    let checkpoint = db.exec("CHECKPOINT");
+    db.exec("SET max_vacuum_tasks=1")?;
+    checkpoint
 }
 
 impl Tiering {
@@ -212,7 +351,7 @@ impl Tiering {
           "failures":s.failures,"refreshes":s.refreshed,"movedRows":s.moved,
           "expiredRows":s.expired,"lastHour":s.last_hour,"activeHour":s.active_hour,
           "completedSlices":s.done,"totalSlices":s.total,"paused":s.paused,
-          "checkpointFailures":s.checkpoint_failures,"lastWalBytes":s.last_wal,"checkpointWarmed":s.warmed,"traceYields":s.trace_yields,"auditYields":s.audit_yields,"writeYields":s.write_yields,"yieldMs":self.delay_ms,"yieldCount":s.yields,"delayedMs":s.delayed_ms})
+          "deferredMergeCycles":s.deferred_merges,"checkpointFailures":s.checkpoint_failures,"lastWalBytes":s.last_wal,"checkpointWarmed":s.warmed,"traceYields":s.trace_yields,"auditYields":s.audit_yields,"writeYields":s.write_yields,"yieldMs":self.delay_ms,"yieldCount":s.yields,"delayedMs":s.delayed_ms})
     }
     // Never sleep inside a DuckDB worker. At a slice boundary prefer a
     // quiet gap in trace traffic, but bound the wait to avoid starvation.
@@ -316,12 +455,15 @@ impl Tiering {
         };
         // Keep the first automatic cycle short after schema changes. Only
         // expand the budget once a WAL rollover has actually been observed.
-        let warmup = {
-            let mut stats = self.stats.lock().unwrap();
-            let previous = std::mem::replace(&mut stats.last_wal, wal);
-            !stats.warmed && wal < previous
+        let stats = &app.writer.stats;
+        let (warmup, due, defer) = {
+            let mut s = self.stats.lock().unwrap();
+            let previous = std::mem::replace(&mut s.last_wal, wal);
+            let batches = crate::load(&stats.telemetry_batches);
+            let (due, defer) = s.checkpoint_plan(Instant::now(), batches, wal);
+            (!s.warmed && wal < previous, due, defer)
         };
-        if !warmup && wal < BACKGROUND_WAL {
+        if !warmup && !due {
             return Ok(Value::Null);
         }
         let mut guard = self.session.lock().unwrap();
@@ -330,17 +472,23 @@ impl Tiering {
             session.run(use_fallback)?;
             self.stats.lock().unwrap().warmed = true;
         }
-        if wal < BACKGROUND_WAL || app.writer.stats.executing.load(Ordering::Relaxed) {
+        if !due || stats.executing.load(Ordering::Relaxed) || crate::load(&stats.depth) > 0 {
             return Ok(Value::Null);
         }
-        let result = app
-            .writer
-            .stats
+        let result = stats
             .timing
             .checkpoint
-            .measure(|| session.run(|db| db.exec("CHECKPOINT")));
+            .measure(|| session.run(|db| checkpoint_db(db, defer)));
+        let mut s = self.stats.lock().unwrap();
         if result.is_err() {
-            self.stats.lock().unwrap().checkpoint_failures += 1;
+            s.checkpoint_failures += 1;
+        } else {
+            s.last_checkpoint = Some(Instant::now());
+            s.deferred_merges = if defer {
+                s.deferred_merges.saturating_add(1)
+            } else {
+                0
+            };
         }
         result.map(|()| Value::Null)
     }
@@ -436,8 +584,9 @@ impl Tiering {
         parts.retain(|p| p.hour >= expire);
         let before = crate::load(&app.writer.stats.telemetry_batches);
         let mut timing = MoveTiming::default();
+        let mut follow_up = Vec::new().into_iter();
         let mut committing = Instant::now();
-        let result = db.transaction(|db| {
+        let (hour, moved, expired, changed) = db.transaction(|db| {
             let first: Option<i64> = db.conn.query_row(
                 "SELECT min(timestamp_ms) FROM application_logs WHERE timestamp_ms < ?",
                 [cutoff],
@@ -447,11 +596,7 @@ impl Tiering {
             let mut moved = 0;
             if let Some(h) = hour {
                 let condition = predicate(h);
-                let rows: i64 = db.conn.query_row(
-                    &format!("SELECT count(*) FROM application_logs WHERE {condition}"),
-                    [],
-                    |r| r.get(0),
-                )?;
+                let rows = row_count(db, &condition)?;
                 // Give ongoing writes headroom for the COPY phase too.
                 if app.writer.small_managed && rows >= 131_072 {
                     if background_enabled(app) {
@@ -489,13 +634,15 @@ impl Tiering {
                 }
                 self.throttle(app, Duration::from_micros(timing.max_slice_us));
                 timing.wal_before = app.backend.wal_bytes().unwrap_or(0);
-                let deleting = Instant::now();
-                let deleted = db.update(
-                    &format!("DELETE FROM application_logs WHERE {condition}"),
-                    &[],
-                )?;
-                timing.delete_us = deleting.elapsed().as_micros() as u64;
-                ensure!(deleted as i64 == rows, "hot row count changed");
+                let split = moved > 0
+                    && self.delay_ms > 0
+                    && background_enabled(app)
+                    && crate::load(&app.writer.stats.telemetry_batches).saturating_sub(before) >= 2;
+                follow_up = cleanup_plan(db, condition, rows, split)?.into_iter();
+                follow_up
+                    .next()
+                    .context("empty cleanup plan")?
+                    .delete(db, &mut timing)?;
             }
             let changed = moved > 0 || !retired.is_empty();
             if changed {
@@ -512,17 +659,31 @@ impl Tiering {
         })?;
         // An overlapping reader can still have seen the hot copy between
         // manifest publication and commit. Invalidate in-flight fills too.
-        if result.0.is_some() {
-            timing.commit_us = committing.elapsed().as_micros() as u64;
+        if hour.is_some() {
+            timing.committed(committing);
+            ranges.clear_pages();
+            for chunk in follow_up {
+                let deleted = db.transaction(|db| {
+                    if !chunk.delete_if_unchanged(db, &mut timing)? {
+                        return Ok(false);
+                    }
+                    timing.commit_yield_us += self.yield_before_commit(&app.writer.stats, before);
+                    committing = Instant::now();
+                    Ok(true)
+                })?;
+                if deleted {
+                    timing.committed(committing);
+                    ranges.clear_pages();
+                }
+            }
             timing.wal_after = app.backend.wal_bytes().unwrap_or(0);
             self.stats.lock().unwrap().last_move = timing;
-            ranges.clear_pages();
         }
         // All readers of the old generation drained at the publication barrier.
         for path in retired {
             fs::remove_file(path)?;
         }
-        Ok(result)
+        Ok((hour, moved - timing.deferred_rows, expired, changed))
     }
 }
 
@@ -661,6 +822,85 @@ fn publish(folder: &Path, parts: &[Part], ranges: &EmptyRanges) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{db::Backend, writer};
+
+    #[test]
+    fn cleanup_rechecks_each_range_and_keeps_concurrent_inserts() -> Result<()> {
+        let mut session = Session::new(Backend::Embedded {
+            path: ":memory:".into(),
+            threads: 1,
+            memory: 128,
+            temp: 0,
+        });
+        session.connect()?;
+        let mut writer = session.reader()?;
+        session.run(|db| {
+            db.exec("CREATE TABLE application_logs AS SELECT i AS timestamp_ms FROM range(900000) AS r(i)")?;
+            let mut timing = MoveTiming::default();
+            let plan = db.transaction(|db| {
+                assert_eq!(cleanup_plan(db, predicate(0), 900000, false)?.len(), 1);
+                let plan = cleanup_plan(db, predicate(0), 900000, true)?;
+                assert_eq!(plan.len(), 3);
+                plan[0].delete(db, &mut timing)?;
+                Ok(plan)
+            })?;
+            // A late event at the boundary changes the next chunk. A row
+            // arriving after the final snapshot must also survive DELETE.
+            writer.run(|w| w.exec("INSERT INTO application_logs VALUES (300000)"))?;
+            assert!(!db.transaction(|db| plan[1].delete_if_unchanged(db, &mut timing))?);
+            assert_eq!(timing.deferred_rows, 300000);
+            db.transaction(|db| {
+                assert_eq!(row_count(db, &plan[2].predicate)?, 300000);
+                writer.run(|w| w.exec("INSERT INTO application_logs VALUES (899999)"))?;
+                assert!(plan[2].delete_if_unchanged(db, &mut timing)?);
+                Ok(())
+            })?;
+            assert_eq!(row_count(db, &plan[1].predicate)?, 300001);
+            assert_eq!(row_count(db, &plan[2].predicate)?, 1);
+            assert_eq!(row_count(db, "TRUE")?, 300002);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn busy_checkpoint_only_defers_merges_temporarily() -> Result<()> {
+        let now = Instant::now();
+        let mut s = Stats::default();
+        assert_eq!(s.checkpoint_plan(now, 0, 100), (false, false));
+        for i in 1..=10 {
+            assert_eq!(s.checkpoint_plan(now, i, BACKGROUND_WAL), (true, true));
+            s.deferred_merges += 1;
+        }
+        s.last_checkpoint = Some(now);
+        assert_eq!(s.checkpoint_plan(now, 10, BACKGROUND_WAL), (false, true));
+        assert_eq!(s.checkpoint_plan(now, 10, URGENT_WAL), (true, true));
+        assert_eq!(s.checkpoint_plan(now, 10, 100), (false, true));
+        assert_eq!(s.checkpoint_plan(now + MERGE_IDLE, 10, 0), (false, false));
+        assert_eq!(s.checkpoint_plan(now + MERGE_IDLE, 10, 100), (true, false));
+        assert_eq!(s.checkpoint_plan(now + MERGE_IDLE, 11, 100), (false, true));
+        s.deferred_merges = 0;
+        assert_eq!(
+            s.checkpoint_plan(now + CHECKPOINT_SPACING, 12, BACKGROUND_WAL),
+            (true, true)
+        );
+        assert_eq!(
+            s.checkpoint_plan(now + CHECKPOINT_SPACING + MERGE_IDLE, 12, 100),
+            (false, false)
+        );
+        let mut session = Session::new(Backend::Embedded {
+            path: ":memory:".into(),
+            threads: 1,
+            memory: 256,
+            temp: 0,
+        });
+        session.run(|db| {
+            db.exec("SET max_vacuum_tasks=1")?;
+            let limit = || db.strings("SELECT current_setting('max_vacuum_tasks')::VARCHAR", &[]);
+            let initial = limit()?;
+            checkpoint_db(db, true)?;
+            assert_eq!(limit()?, initial);
+            Ok(())
+        })
+    }
 
     #[test]
     fn restoring_checkpoint_skips_active_maintenance_and_respects_sampling() -> Result<()> {

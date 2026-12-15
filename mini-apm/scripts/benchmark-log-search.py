@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPSConnection
 import gzip
+import hashlib
 import itertools
 import json
 import math
@@ -70,7 +71,24 @@ def summary(values):
     )
 
 
-def check_limits(result, write_ms, rss_mib, p99_ms=None):
+def stall_windows(stalls, start, logs, spans):
+    """Correlate the collector's end timestamps with client schedules on this host."""
+    windows = {}
+    for stage, events in stalls.items():
+        windows[stage] = []
+        for event in events:
+            end = event["endMs"]
+            duration = event["elapsedUs"] / 1000
+            entry = dict(endOffsetMs=end-start, elapsedMs=duration)
+            if stage == "checkpoint":
+                for key, samples in (("logs", logs), ("spans", spans)):
+                    inside = [ms for ts, ms in samples if end-duration <= ts < end]
+                    entry[key] = summary(inside)
+            windows[stage].append(entry)
+    return windows
+
+
+def check_limits(result, write_ms, rss_mib, p99_ms=None, minute_ms=None, archive_ms=None):
     failures = []
     if write_ms is not None:
         during = result["phases"].get("during", {})
@@ -87,15 +105,33 @@ def check_limits(result, write_ms, rss_mib, p99_ms=None):
                 failures.append(f"{key}: no fixed-rate samples")
             elif timing["p99Ms"] >= p99_ms:
                 failures.append(f"{key} full P99 {timing['p99Ms']} ms >= {p99_ms} ms")
+    if minute_ms is not None:
+        if not result.get("intervals"):
+            failures.append("no write intervals")
+        for window in result.get("intervals", []):
+            for key in ("logs", "spans"):
+                series = window.get(key, {})
+                label = f"{key} at {window['startSec']}s"
+                if not series.get("n"):
+                    failures.append(f"{label}: no samples")
+                elif series["p99Ms"] >= minute_ms:
+                    failures.append(f"{label} P99 {series['p99Ms']} ms >= {minute_ms} ms")
+    if archive_ms is not None:
+        for key in ("write", "spanWrites"):
+            series = result["phases"].get("during", {}).get(key, {})
+            if not series.get("n"):
+                failures.append(f"{key} archive: no samples")
+            elif series["p99Ms"] >= archive_ms:
+                failures.append(f"{key} archive P99 {series['p99Ms']} ms >= {archive_ms} ms")
     if rss_mib is not None:
-        peak = max(result["startupSampleRssMiB"], result["peakRssMiB"])
+        peak = max(result["startupSampleRssMiB"], result.get("warmupSampleRssMiB", 0), result["peakRssMiB"])
         if peak >= rss_mib:
             failures.append(f"Collector RSS {peak} MiB >= {rss_mib} MiB")
     if failures:
         raise RuntimeError(", ".join(failures))
 
 
-def exercise(args, proc, connect, tokens, out):
+def exercise(args, proc, connect, tokens, out, sampler, warmed):
     tier = args.tier_start_ms
     end = (tier or START) + args.hours * HOUR
     samples, trace_samples, write_samples, search_samples, moves = [], [], [], [], []
@@ -130,14 +166,14 @@ def exercise(args, proc, connect, tokens, out):
     def rss_kib():
         return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(proc.pid)]))
 
-    def sample(stop):
+    def sample(stop, poll_status=False):
         peak = 0
         next_sample = time.perf_counter() + 30
         with closing(connect()) as client:
             while not stop.is_set():
                 rss = rss_kib()
                 peak = max(peak, rss)
-                if tier and stop is not ready:
+                if tier and poll_status:
                     samples.append((time.time_ns() // 1000000, rss / 1024))
                     health = json.loads(call(client, "/api/system/status?light=true")[1])
                     info = health["logTiering"]
@@ -162,7 +198,7 @@ def exercise(args, proc, connect, tokens, out):
     # A TLS handshake can wait for the entire summary build. Sample independently.
     started = time.perf_counter()
     ready = threading.Event()
-    with closing(connect()) as client, ThreadPoolExecutor(max_workers=1) as sampler:
+    with closing(connect()) as client:
         startup = sampler.submit(sample, ready)
         try:
             for _ in range(1800):
@@ -180,6 +216,9 @@ def exercise(args, proc, connect, tokens, out):
             ready.set()
         ready_ms = (time.perf_counter() - started) * 1000
         startup_peak = startup.result()
+        # Keep sampling RSS while validating fixtures and seeding AIOps.
+        # Do not poll DuckDB or charge these samples to the timed phase.
+        warmup = sampler.submit(sample, warmed)
         counts = state["counts"]
         archived = state["emptyLogRanges"]["archive"]["rows"] if args.archive_root else 0
         hot = 1000000 * args.hours - archived
@@ -277,8 +316,18 @@ def exercise(args, proc, connect, tokens, out):
     # Measure the same 50 trace IDs without log searches, also over a warm TLS socket.
     ids = [row["traceId"] for row in page["logs"]]
 
-    def trace_time(client, i):
-        tid = ids[i % len(ids)]
+    trace_groups = {"repeat": [], "distinct": []}
+
+    def trace_time(client, i, mixed=False):
+        group = "repeat"
+        if mixed and i % 2:
+            # ApplicationLogSeed hashes "trace-N". Walk the million source
+            # traces in a reproducible permutation rather than sampling a page.
+            index = (i // 2 * 7919 + 12345) % 1000000
+            tid = hashlib.md5(f"trace-{index}".encode(), usedforsecurity=False).hexdigest()
+            group = "distinct"
+        else:
+            tid = ids[(i // 2 if mixed else i) % len(ids)]
         stamp = time.time_ns() // 1000000
         start = time.perf_counter()
         detail = call(client, "/api/traces/" + tid)[1]
@@ -286,6 +335,8 @@ def exercise(args, proc, connect, tokens, out):
         assert json.loads(detail)["traceId"] == tid
         if tier:
             trace_samples.append((stamp, ms))
+            if mixed:
+                trace_groups[group].append((stamp, ms))
         return ms
 
     with closing(connect()) as client:
@@ -349,7 +400,8 @@ def exercise(args, proc, connect, tokens, out):
 
     if args.fixed_seconds:
         with closing(connect()) as client:
-            prior = json.loads(call(client, "/api/system/status?light=true")[1])["storageTiming"]
+            initial_status = json.loads(call(client, "/api/system/status?light=true")[1])
+            prior = initial_status["storageTiming"]
     trace_samples.clear()
     done = threading.Event()
     starts, completions = [], []
@@ -363,6 +415,7 @@ def exercise(args, proc, connect, tokens, out):
     wall = []
 
     def begin():
+        warmed.set()
         wall.append(time.time_ns() // 1000000)
         starts.append(time.perf_counter())
 
@@ -457,7 +510,7 @@ def exercise(args, proc, connect, tokens, out):
         elapsed = []
         with closing(connect()) as client:
             while not done.is_set():
-                elapsed.append(trace_time(client, len(elapsed)))
+                elapsed.append(trace_time(client, len(elapsed), args.mixed_trace_ids))
                 done.wait(0.05 if tier else 0.25)
         return elapsed
 
@@ -608,7 +661,7 @@ def exercise(args, proc, connect, tokens, out):
         return times
 
     with ThreadPoolExecutor(max_workers=args.clients + 4 + 2 * lanes) as pool:
-        rss = pool.submit(sample, done)
+        rss = pool.submit(sample, done, True)
         tracer = pool.submit(trace_reads)
         if args.aiops:
             monitor = pool.submit(monitor_aiops)
@@ -686,6 +739,7 @@ def exercise(args, proc, connect, tokens, out):
         duckdbThreads=args.duckdb_threads,
         application=args.application,
         uniqueMisses=args.unique_misses,
+        writerWarmup=state.get("writerWarmup"),
         emptyRanges=state.get("emptyLogRanges"),
         fixtureLogs=1000000 * args.hours,
         archiveRows=archived,
@@ -694,6 +748,7 @@ def exercise(args, proc, connect, tokens, out):
         elapsedSeconds=round(seconds, 3),
         idleTraceReads=summary(idle),
         startupSampleRssMiB=startup_peak,
+        warmupSampleRssMiB=warmup.result(),
         readyMs=round(ready_ms, 2),
         total=len(rows),
         ok=len(success),
@@ -737,6 +792,11 @@ def exercise(args, proc, connect, tokens, out):
                 # Process-lifetime maxima can come from initialization. Record
                 # counts separately for the concurrent read/write interval.
                 result["fixed"]["auditSeparateDevice"] = args.audit_file.stat().st_dev != out.stat().st_dev
+                result["fixed"]["warmupMs"] = round((starts[0]-started)*1000-ready_ms, 2)
+                result["fixed"]["beforeLoad"] = {k: prior[k] for k in
+                    ("checkpoint", "writeRows", "commit") if k in prior}
+                result["fixed"]["writeStalls"] = stall_windows(
+                    state.get("writeStalls", {}), wall[0], write_samples, span_samples)
                 result["fixed"]["checkpointSamples"] = [
                     dict(item, observedMs=item["observedMs"]-wall[0]) for item in checkpoints
                     if item["count"] > prior.get("checkpoint", {}).get("count", 0)]
@@ -802,6 +862,17 @@ def exercise(args, proc, connect, tokens, out):
                     ),
                 )
             if fixed:
+                if args.mixed_trace_ids:
+                    result["traceGroups"] = {
+                        name: dict(full=summary([ms for _, ms in samples]),
+                                   during=summary([ms for ts, ms in samples if phase(ts) == "during"]))
+                        for name, samples in trace_groups.items()
+                    }
+                if "traceDetailCache" in state:
+                    cache = state["traceDetailCache"].copy()
+                    for key in ("hits", "misses"):
+                        cache[key] -= initial_status["traceDetailCache"][key]
+                    result["traceDetailCache"] = cache
                 # Keep the full wall-clock phases above. Also expose any
                 # backlog after publication and the worst individual hour.
                 def window(lo, hi):
@@ -821,6 +892,14 @@ def exercise(args, proc, connect, tokens, out):
                     )])
                     for label, data in (("logs", write_samples), ("spans", span_samples))
                 }
+                # Identify the slowest scheduled request, even when its receipt
+                # fell outside the corresponding archive or checkpoint window.
+                result["worstBatch"] = {}
+                for label, data in (("logs", write_samples), ("spans", span_samples)):
+                    ts, ms = max(data, key=lambda item: item[1])
+                    result["worstBatch"][label] = dict(
+                        startOffsetMs=ts-wall[0], receiptOffsetMs=round(ts-wall[0]+ms, 2),
+                        phase=phase(ts), elapsedMs=round(ms, 2))
                 result["worstScheduledMs"] = {
                     label: round(max(ms for _, ms in data), 2)
                     for label, data in (("logs", write_samples), ("spans", span_samples))
@@ -842,7 +921,8 @@ def exercise(args, proc, connect, tokens, out):
     assert len(success) == len(rows) and not any(
         v for k, v in result["queue"].items() if k != "queueDepthPeak"
     )
-    check_limits(result, args.max_archive_write_p95_ms, args.max_rss_mib, args.max_write_p99_ms)
+    check_limits(result, args.max_archive_write_p95_ms, args.max_rss_mib, args.max_write_p99_ms,
+                 args.max_minute_write_p99_ms, args.max_archive_write_p99_ms)
 
 
 def main():
@@ -905,22 +985,34 @@ def main():
                         help="Require both fixed-rate streams' aggregate archive P95 below this value")
     parser.add_argument("--max-write-p99-ms", type=int,
                         help="Require each full fixed-rate stream P99 below this value")
+    parser.add_argument("--max-minute-write-p99-ms", type=int,
+                        help="Check both streams in every minute, including a partial final minute")
+    parser.add_argument("--max-archive-write-p99-ms", type=int,
+                        help="Check both streams across all archive windows combined")
     parser.add_argument("--max-rss-mib", type=int,
                         help="Require sampled Collector RSS at startup and under load below this value")
+    parser.add_argument("--mixed-trace-ids", action="store_true",
+                        help="Alternate repeated trace IDs with distinct ApplicationLogSeed traces")
+    parser.add_argument("--trace-cache-kib", type=int, default=1024,
+                        help="Embedded trace detail cache per tenant, 0 disables")
     parser.add_argument("--aiops", action="store_true",
                         help="add daily history, two adaptive rules, report and evidence queries")
     parser.add_argument("--audit-dir", type=Path, help="New private directory for isolated audit I/O")
     args = parser.parse_args()
+    if args.mixed_trace_ids and not (args.fixed_seconds and args.application and args.hours == 10):
+        parser.error("--mixed-trace-ids needs a fixed run with a ten-hour application fixture")
+    if not 0 <= args.trace_cache_kib <= 4096:
+        parser.error("--trace-cache-kib must be between 0 and 4096")
     if args.aiops and not args.fixed_seconds:
         parser.error("--aiops needs --fixed-seconds")
     if args.max_archive_write_p95_ms is not None and (
         not args.fixed_seconds or args.max_archive_write_p95_ms <= 0
     ):
         parser.error("--max-archive-write-p95-ms needs a positive limit and --fixed-seconds")
-    if args.max_write_p99_ms is not None and (
-        not args.fixed_seconds or args.max_write_p99_ms <= 0
-    ):
-        parser.error("--max-write-p99-ms needs a positive limit and --fixed-seconds")
+    for option in ("max_write_p99_ms", "max_minute_write_p99_ms", "max_archive_write_p99_ms"):
+        limit = getattr(args, option)
+        if limit is not None and (not args.fixed_seconds or limit <= 0):
+            parser.error(f"--{option.replace('_', '-')} needs a positive limit and --fixed-seconds")
     if args.max_rss_mib is not None and args.max_rss_mib <= 0:
         parser.error("--max-rss-mib must be positive")
     if args.fixed_seconds and (not args.span_writes or not 1 <= args.fixed_seconds <= 3600
@@ -1002,6 +1094,7 @@ def main():
         MINI_DUCKDB_THREADS=str(args.duckdb_threads),
         MINI_QUERY_CONNECTIONS="2",
         MINI_LOG_HINT_HOURS=str(args.hint_hours),
+        MINI_TRACE_CACHE_KIB=str(args.trace_cache_kib),
         MINI_RETENTION_HOURS="0",
     )
     if args.cache_kib is not None:
@@ -1030,7 +1123,12 @@ def main():
             [args.binary.resolve(), str(port), out], env=env, stdout=log, stderr=log
         )
         try:
-            exercise(args, proc, connect, tokens, out)
+            warmed = threading.Event()
+            with ThreadPoolExecutor(max_workers=1) as sampler:
+                try:
+                    exercise(args, proc, connect, tokens, out, sampler, warmed)
+                finally:
+                    warmed.set()
         finally:
             proc.terminate()
             proc.wait(timeout=30)

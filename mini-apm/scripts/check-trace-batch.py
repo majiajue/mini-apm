@@ -170,6 +170,60 @@ def check_shared_reads(port, keys, context, audit):
                 print("PASS", tenant, "isolated query results and per-request audit", counters)
 
 
+def check_detail_cache(port, keys, context, audit):
+    trace = runpy.run_path(str(Path(__file__).with_name("benchmark-ingest.py")))["trace"]
+    old = time.time_ns() // 1000 - 3 * 3600 * 1000000
+    root = json.loads(gzip.decompress(trace(700, old, 2)))
+    path = "/api/traces/" + root["traceId"]
+    detail_requests = []
+    with closing(HTTPSConnection("127.0.0.1", port, context=context, timeout=10)) as conn:
+        def request(url, body=None, tenant="default", role="query", expected=200):
+            conn.request("GET" if body is None else "POST", url,
+                         None if body is None else json.dumps(body),
+                         headers={"Authorization": "Bearer " + keys[tenant][role],
+                                  "Content-Type": "application/json"})
+            with conn.getresponse() as response:
+                data = response.read()
+                assert response.status == expected, (url, response.status)
+                if url == path and expected == 200:
+                    detail_requests.append((response.getheader("X-APM-Request-ID"), tenant))
+                if expected == 200 and role == "query":
+                    assert response.getheader("Content-Type") == "application/json"
+                    return json.loads(data)
+
+        def counters():
+            return request("/api/system/status?light=true")["traceDetailCache"]
+
+        request(path, expected=404)
+        request("/v1/traces", root, role="ingest")
+        first = request(path)
+        before = counters()
+        assert request(path) == first and counters()["hits"] == before["hits"] + 1
+        request(path, role="ingest", expected=403)
+        request(path, tenant="tenant-b", expected=404)
+        peer = dict(root, service="other-tenant")
+        request("/v1/traces", peer, tenant="tenant-b", role="ingest")
+        assert request(path, tenant="tenant-b")["service"] == "other-tenant"
+        child = json.loads(gzip.decompress(trace(701, old, 2)))
+        child.update(traceId=root["traceId"], service="downstream")
+        child["spans"][0]["parentId"] = root["spans"][1]["spanId"]
+        request("/v1/traces", child, role="ingest")
+        assert len(request(path)["spans"]) == 4
+        request("/v1/processes", dict(service=root["service"], instance=root["instance"],
+                                      language="java"), role="ingest")
+        assert any(s["language"] == "java" for s in request(path)["services"])
+        request("/api/system/purge?olderThanHours=1", {}, role="admin")
+        request(path, expected=404)
+        assert request(path, tenant="tenant-b")["service"] == "other-tenant"
+    records = [json.loads(row) for row in audit.read_text().splitlines()]
+    completed = {r["requestId"]: r for r in records if r["phase"] == "complete"}
+    assert len(set(detail_requests)) == len(detail_requests) == 6
+    for request_id, tenant in detail_requests:
+        row = completed[request_id]
+        assert row["status"] == 200 and row["tenant"] == tenant
+    print("PASS trace detail hit, isolation, late spans, language refresh, purge and audit")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -196,6 +250,7 @@ def main():
         try:
             check(port, keys, context)
             check_shared_reads(port, keys, context, directory/"audit.jsonl")
+            check_detail_cache(port, keys, context, directory/"audit.jsonl")
         finally:
             proc.terminate()
             proc.wait(timeout=30)

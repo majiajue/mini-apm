@@ -81,6 +81,53 @@ def main(args):
     def status():
         return call("/api/system/status")
 
+    if args.split_cleanup:
+        # Insert late events after the export snapshot is pinned but before
+        # publication. Leave a hot/cold overlap across a forced restart.
+        seed = root / "seed"
+        seed.mkdir()
+        project = Path(__file__).resolve().parent.parent
+        subprocess.run([
+            "java", "-Xmx192m", "--class-path", str(project / "collector/target/lib/*"),
+            str(project / "scripts/fixtures/ApplicationLogSeed.java"),
+            str(seed / "mini-apm.duckdb"), str(project / "collector-rust/src/schema.sql"),
+            "1", str((hour - 5) * HOUR), "--large-vocabulary",
+        ], check=True)
+        os.environ["MINI_LOG_TIER_INTERVAL_SECONDS"] = "4"
+        first = args.output = root / "moving"
+        early, late = record(1, 5), record(2, 5)
+        early["message"] = late["message"] = "cleanup-arrival"
+        late["timestamp"] += HOUR - 1000
+        with helpers["collector"](args, seed=seed) as (proc, _, connect, _, tokens):
+            wait_for(lambda: status()["logTiering"]["activeHour"] == hour - 5)
+            send(early)
+            send(late)
+            wait_for(lambda: status()["logTiering"]["movedRows"] > 0)
+            state = status()
+            tier = state["logTiering"]
+            move = tier["lastMove"]
+            assert move["deleteCommits"] >= 2 and 0 < move["maxCommitUs"] <= move["commitUs"]
+            assert move["deferredRows"] > 0 and move["deferredRows"] + tier["movedRows"] == 1000000
+            assert state["counts"]["applicationLogs"] == move["deferredRows"] + 2
+            assert not tier["failures"] and len(find("cleanup-arrival")["logs"]) == 2
+            assert len(find("order=99999 stage=9")["logs"]) == 1
+            proc.kill()
+            proc.wait(timeout=10)
+        args.output = root / "merged"
+        with helpers["collector"](args, seed=first) as (_, _, connect, _, tokens):
+            assert len(find("cleanup-arrival")["logs"]) == 2
+            assert len(find("order=99999 stage=9")["logs"]) == 1
+            wait_for(lambda: status()["logTiering"]["movedRows"] == move["deferredRows"] + 2)
+            assert status()["counts"]["applicationLogs"] == 0
+            assert call("/api/system/status?storage=true")["logStorage"]["archive"]["rows"] == 1000002
+            events = find("cleanup-arrival")["logs"]
+            assert {e["eventId"] for e in events} == {early["eventId"], late["eventId"]}
+            assert len(events) == 2 and all(e["archived"] for e in events)
+            assert not find("cleanup-arrival", tenant="tenant-b")["logs"]
+            assert len(find("order=99999 stage=9")["logs"]) == 1
+            print("PASS split cleanup, late arrivals, crash, overlap and remerge", move)
+        return
+
     args.output = root / "first"
     with helpers["collector"](args) as (_, _, connect, _, tokens):
         assert not find()["logs"]
@@ -182,4 +229,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--split-cleanup", action="store_true",
+                        help="Run the million-row managed archive recovery case (needs Java fixtures)")
     main(parser.parse_args())

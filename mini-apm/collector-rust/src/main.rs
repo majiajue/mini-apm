@@ -27,6 +27,7 @@ mod redis;
 mod silences;
 mod slow_sql;
 mod timing;
+mod trace_cache;
 mod transport;
 mod writer;
 
@@ -803,8 +804,33 @@ async fn trace_list(Extension(app): Extension<App>, Query(q): Query<queries::Que
         .await
 }
 async fn trace(Extension(app): Extension<App>, ParamPath(id): ParamPath<String>) -> Api {
-    app.read_class(true, move |db| queries::trace(db, &id))
-        .await
+    let stats = app.writer.stats.clone();
+    if !stats.trace_cache.enabled() || !ingest::hex_id(&id, 32) {
+        return app
+            .read_class(true, move |db| queries::trace(db, &id))
+            .await;
+    }
+    let queued = Instant::now();
+    let permit = app.gate(true).acquire().await?;
+    let body = match stats.trace_cache.lookup(&id) {
+        Ok(body) => body,
+        Err(revision) => {
+            let result = app
+                .read_admitted(true, queued, Arc::new(permit), move |db| {
+                    let Some(detail) = queries::trace(db, &id)? else {
+                        return Ok(None);
+                    };
+                    let bytes =
+                        axum::body::Bytes::from(serde_json::to_vec(&detail)?.into_boxed_slice());
+                    stats.trace_cache.store(id, revision, &bytes);
+                    Ok(Some(bytes))
+                })
+                .await;
+            app.tiering.trace_finished(queued.elapsed());
+            result?.ok_or(ApiError::Missing)?
+        }
+    };
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 async fn span_pod(
     Extension(app): Extension<App>,
@@ -1191,7 +1217,7 @@ fn runtime_status(state: &Collector, light: bool) -> Value {
         "telemetryTiming":{"lastWaitUs":load(&stats.last_batch_wait_us),"maxWaitUs":load(&stats.max_batch_wait_us),
                            "lastRunUs":load(&stats.last_batch_run_us),"maxRunUs":load(&stats.max_batch_run_us)},
         "committedWithoutReceiver":load(&stats.committed_without_receiver),
-        "storageTiming":stats.timing.status(),
+        "storageTiming":stats.timing.status(),"traceDetailCache":stats.trace_cache.status(),
         "largeResponses":state.large_responses.status(),
         "queryCoalescing":{"traceLists":state.trace_queue.status(),"metrics":state.metric_queue.status()},
         "queueDepthPeak":load(&stats.depth_peak),"queueBytesPeak":load(&stats.bytes_peak),
@@ -1206,6 +1232,9 @@ fn runtime_status(state: &Collector, light: bool) -> Value {
         if light {
             return data;
         }
+        data["writerWarmup"] =
+            json!({"parallel":state.writer.parallel_warmup,"elapsedMs":state.writer.warmup_ms});
+        data["writeStalls"] = stats.timing.write_stalls();
         data["fileSizeBytes"] = json!(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
         data["walSizeBytes"] = json!(state.backend.wal_bytes().unwrap_or(0));
     } else {
