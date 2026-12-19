@@ -73,6 +73,12 @@ pub struct WriteTiming {
 }
 
 impl WriteTiming {
+    // Only the single telemetry writer records the commit timer.
+    pub fn last_elapsed(&self) -> Duration {
+        let sample = self.total.0.lock().unwrap_or_else(|e| e.into_inner());
+        Duration::from_micros(sample.last_us)
+    }
+
     pub fn measure<T>(&self, work: impl FnOnce() -> T) -> T {
         let start = Instant::now();
         let result = work();

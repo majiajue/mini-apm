@@ -106,6 +106,8 @@ def main(args):
             state = status()
             tier = state["logTiering"]
             move = tier["lastMove"]
+            assert 0 < move["publishStartMs"] <= move["publishEndMs"] <= tier["finishedMs"]
+            assert 0 <= move["copyYieldUs"] + move["syncYieldUs"] <= move["exportUs"] - move["syncUs"]
             assert move["deleteCommits"] >= 2 and 0 < move["maxCommitUs"] <= move["commitUs"]
             assert move["deferredRows"] > 0 and move["deferredRows"] + tier["movedRows"] == 1000000
             assert state["counts"]["applicationLogs"] == move["deferredRows"] + 2
@@ -164,7 +166,8 @@ def main(args):
         assert timing["exportUs"] >= timing["maxSliceUs"] > 0
         assert all(timing[k] > 0 for k in ("deleteUs", "publishUs", "commitUs"))
         assert timing["checkpointMib"] == 0  # Small moves leave the WAL trigger alone.
-        assert timing["commitYieldUs"] == 0
+        assert timing["commitYieldUs"] == timing["syncYieldUs"] == timing["copyYieldUs"] == 0
+        assert 0 < timing["publishStartMs"] <= timing["publishEndMs"]
         assert storage["logStorage"]["compression"]["sampleFiles"] == 1
         assert storage["logStorage"]["compression"]["compressedBytes"] > 0
         assert storage["logStorage"]["archive"]["bytes"] > 0

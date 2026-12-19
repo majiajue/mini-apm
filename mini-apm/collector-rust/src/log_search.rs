@@ -37,6 +37,7 @@ struct RangeState {
     page_hits: u64,
     page_misses: u64,
     direct_hits: u64,
+    direct_empty: u64,
     rolling_hits: u64,
     // No forward reuse until the single writer has bounded existing data.
     newest: Option<[i64; 6]>,
@@ -163,6 +164,18 @@ impl RangeState {
             .unwrap_or(end)
     }
 
+    // A local move preserves membership but changes the archived flag.
+    // Always cancel in-flight fills and negative ranges. A truncated page
+    // sorted newest-first proves every returned row is newer than the move
+    // if its oldest cached timestamp is above the affected hour.
+    fn invalidate_through(&mut self, end_exclusive: i64) {
+        self.entries.clear();
+        self.pages.retain(|page| {
+            page.start >= end_exclusive
+                || (page.more && page.times.last().is_some_and(|t| *t >= end_exclusive))
+        });
+    }
+
     fn bytes(&self) -> usize {
         self.pages.iter().map(Page::size).sum()
     }
@@ -214,6 +227,10 @@ impl EmptyRanges {
     pub fn set_budget(&self, bytes: usize) {
         self.0.lock().unwrap().capacity = bytes;
     }
+    pub fn moved_through(&self, end_exclusive: i64) {
+        self.0.lock().unwrap().invalidate_through(end_exclusive);
+    }
+
     pub fn clear_pages(&self) {
         let mut state = self.0.lock().unwrap();
         state.entries.clear();
@@ -274,7 +291,7 @@ impl EmptyRanges {
     }
     // Pin each entire HTTP lookup (including both halves of a context).
     // Publishing waits for old scans, never for a reader pool connection.
-    pub fn publish(&self, archive: Archive, external: bool) {
+    pub fn publish(&self, archive: Archive, local_end: Option<i64>) {
         let _exclusive = self.1.write().unwrap();
         let mut state = self.0.lock().unwrap();
         if let Some(newest) = &mut state.newest {
@@ -285,11 +302,12 @@ impl EmptyRanges {
         }
         state.gaps = Default::default();
         state.archive = Arc::new(archive);
-        state.pages.clear();
-        state.entries.clear();
-        // A local move preserves membership. An external import can add
-        // unseen terms anywhere in the previous coverage.
-        if external {
+        if let Some(end) = local_end {
+            state.invalidate_through(end);
+        } else {
+            // External imports may add unseen terms anywhere.
+            state.pages.clear();
+            state.entries.clear();
             state.hours.truncate(0);
         }
     }
@@ -401,7 +419,7 @@ impl EmptyRanges {
 
     pub fn status(&self) -> Value {
         let state = self.0.lock().unwrap();
-        json!({"pageCache":{"budgetBytes":state.capacity,"bytes":state.bytes(),"entries":state.pages.len(),"hits":state.page_hits,"misses":state.page_misses,"directHits":state.direct_hits,"rollingHits":state.rolling_hits,
+        json!({"pageCache":{"budgetBytes":state.capacity,"bytes":state.bytes(),"entries":state.pages.len(),"hits":state.page_hits,"misses":state.page_misses,"directHits":state.direct_hits,"directEmpty":state.direct_empty,"rollingHits":state.rolling_hits,
             "spanInvalidations":state.span_invalidations,"spanBatches":state.span_batches,"spanOverflows":state.span_overflows},"archive":state.archive.status(),"summary":state.hours.status(),"hits":state.hits,"entries":state.entries.iter().filter(|r| r.empty).count()})
     }
 
@@ -655,6 +673,26 @@ impl Lookup {
             return Ok(None);
         };
         let Some(page) = state.pages.iter().rev().find(|p| p.covers(&key, q)) else {
+            // The same snapshot protects the committed high water mark and
+            // hour summaries. An absent literal can be proved without taking
+            // a database reader. Never infer absence in an unindexed prefix.
+            if state.no_legacy_errors
+                && !q.filters.contains_key("match")
+                && let Some(text) = q.filters.get("q")
+                && let Some(high) = state.newest.and_then(|times| times.into_iter().max())
+            {
+                let end = q.end.min(high);
+                if q.start <= end && state.hours.lower_bound(q.start, end, text) > end {
+                    state.direct_empty += 1;
+                    if state.capacity > 0 {
+                        state.page_misses += 1;
+                    }
+                    return Ok(Some(serde_json::to_vec(&json!({
+                        "logs": [], "hasMore": false, "nextCursor": null,
+                        "fromMs": q.start, "toMs": q.end
+                    }))?));
+                }
+            }
             return Ok(None);
         };
         let Some((limit, end, next)) = &page.prefix else {
@@ -1363,6 +1401,43 @@ mod tests {
     }
 
     #[test]
+    fn negative_fast_path_follows_late_writes_and_legacy_arrivals() -> Result<()> {
+        let conn = duckdb::Connection::open_in_memory()?;
+        let db = Db {
+            conn: &conn,
+            remote: false,
+        };
+        db.exec(include_str!("schema.sql"))?;
+        db.exec("INSERT INTO application_logs VALUES (sha256('x'),900,'INFO','svc','a','w','订单成功','','')")?;
+        let ranges = EmptyRanges::default();
+        ranges.initialize_bounds(db)?;
+        let lookup = |text: &str| -> Result<Lookup> {
+            Ok(Lookup::Page(Box::new(query(&[
+                ("kind", "application"),
+                ("q", text),
+            ])?)))
+        };
+        let missing = lookup("订单失败")?;
+        assert!(missing.cached_page(&ranges)?.is_none());
+        ranges.warm(db, 1)?;
+        let body = missing.cached_page(&ranges)?.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            lookup("订单失败")?.run(db, &ranges)?
+        );
+        assert!(lookup("成功")?.cached_page(&ranges)?.is_none());
+        ranges.committed(std::iter::once((
+            Kind::ApplicationLogs,
+            &json!({"timestamp":100,"level":"INFO","message":"订单失败"}),
+        )));
+        assert!(missing.cached_page(&ranges)?.is_none());
+        assert_eq!(ranges.status()["pageCache"]["directEmpty"], 1);
+        ranges.legacy_arriving();
+        assert!(lookup("未知用户")?.cached_page(&ranges)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn chinese_terms_intersect_across_indexed_and_live_ranges() -> Result<()> {
         let conn = duckdb::Connection::open_in_memory()?;
         let db = Db {
@@ -1454,7 +1529,7 @@ mod tests {
         }
         assert_eq!(limit(201), 201);
         assert_eq!(limit(391), 399);
-        ranges.publish(Archive::default(), true);
+        ranges.publish(Archive::default(), None);
         assert_eq!(limit(391), 391);
     }
 
@@ -1484,6 +1559,10 @@ mod tests {
         let first = ranges.search(db, make("10", both)?)?;
         assert_eq!(first["logs"][0]["timestamp"], 9);
         let cached = |end| Lookup::Page(Box::new(make(end, both)?)).cached_page(&ranges);
+        // First six rows cover timestamps 9..4. Movement through 3
+        // leaves the cached prefix intact even though the query starts at 0.
+        ranges.publish(Archive::default(), Some(4));
+        ranges.moved_through(4);
         assert!(cached("8")?.is_none()); // top row falls outside the window
         let direct: Value = serde_json::from_slice(&cached("9")?.unwrap())?;
         let mut expected = first.clone();
@@ -1500,6 +1579,12 @@ mod tests {
             make("6", both)?.load(db)?
         );
         assert_eq!(ranges.status()["pageCache"]["hits"], 2);
+        ranges.moved_through(5);
+        assert!(cached("9")?.is_none());
+        ranges.search(db, make("10", both)?)?;
+        ranges.publish(Archive::default(), None);
+        assert!(cached("9")?.is_none());
+        ranges.search(db, make("10", both)?)?;
         assert_eq!(ranges.search(db, make("10", "WARN")?)?["logs"], json!([]));
         ranges.committed(std::iter::once((
             Kind::ApplicationErrors,

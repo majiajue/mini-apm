@@ -25,6 +25,10 @@ static MAINTENANCE: Mutex<()> = Mutex::new(());
 #[serde(rename_all = "camelCase")]
 struct MoveTiming {
     export_us: u64,
+    sync_yield_us: u64,
+    copy_yield_us: u64,
+    publish_start_ms: i64,
+    publish_end_ms: i64,
     delete_us: u64,
     publish_us: u64,
     commit_yield_us: u64,
@@ -156,6 +160,8 @@ struct Stats {
     last_batches: u64,
     last_ingest: Option<Instant>,
     last_checkpoint: Option<Instant>,
+    checkpoint_wal: u64,
+    checkpoint_elapsed: Duration,
     deferred_merges: u64,
     warmed: bool,
     trace_yields: u64,
@@ -180,6 +186,9 @@ const MIB: u64 = 1024 * 1024;
 // contribution there without increasing steady-state checkpoint frequency.
 const INITIAL_WAL: u64 = 6 * MIB;
 const BACKGROUND_WAL: u64 = 12 * MIB;
+const WARMED_WAL: u64 = 3 * MIB;
+const SLOW_WAL: u64 = 9 * MIB;
+const SLOW_CHECKPOINT: Duration = Duration::from_millis(350);
 // A large archive delete can put two checkpoints almost back-to-back.
 // Let a modest WAL grow for a minute, retaining the old trigger as a bypass.
 const URGENT_WAL: u64 = 20 * MIB;
@@ -245,8 +254,18 @@ impl Stats {
         // A no-op with no WAL cannot do useful work. Wait for new changes.
         let catch_up = !busy && self.deferred_merges > 0 && wal > 0;
         let due = match self.last_checkpoint {
+            // After a startup rollover a working set of dirty ART pages
+            // can still be resident. Bound the first busy cycle separately.
+            None if busy && self.warmed => wal >= WARMED_WAL,
             None => wal >= INITIAL_WAL,
-            Some(t) => wal >= BACKGROUND_WAL && now.duration_since(t) >= CHECKPOINT_SPACING,
+            Some(t) => {
+                let limit = if busy && self.checkpoint_elapsed >= SLOW_CHECKPOINT {
+                    SLOW_WAL
+                } else {
+                    BACKGROUND_WAL
+                };
+                wal >= limit && now.duration_since(t) >= CHECKPOINT_SPACING
+            }
         };
         (wal >= URGENT_WAL || due || catch_up, busy)
     }
@@ -369,7 +388,7 @@ impl Tiering {
           "failures":s.failures,"refreshes":s.refreshed,"movedRows":s.moved,
           "expiredRows":s.expired,"lastHour":s.last_hour,"activeHour":s.active_hour,
           "completedSlices":s.done,"totalSlices":s.total,"paused":s.paused,
-          "deferredMergeCycles":s.deferred_merges,"checkpointFailures":s.checkpoint_failures,"lastWalBytes":s.last_wal,"checkpointWarmed":s.warmed,"traceYields":s.trace_yields,"auditYields":s.audit_yields,"writeYields":s.write_yields,"yieldMs":self.delay_ms,"yieldCount":s.yields,"delayedMs":s.delayed_ms})
+          "deferredMergeCycles":s.deferred_merges,"checkpointFailures":s.checkpoint_failures,"checkpointInputWalBytes":s.checkpoint_wal,"lastWalBytes":s.last_wal,"checkpointWarmed":s.warmed,"traceYields":s.trace_yields,"auditYields":s.audit_yields,"writeYields":s.write_yields,"yieldMs":self.delay_ms,"yieldCount":s.yields,"delayedMs":s.delayed_ms})
     }
     // Never sleep inside a DuckDB worker. At a slice boundary prefer a
     // quiet gap in trace traffic, but bound the wait to avoid starvation.
@@ -499,15 +518,20 @@ impl Tiering {
         if !due || stats.executing.load(Ordering::Relaxed) || crate::load(&stats.depth) > 0 {
             return Ok(Value::Null);
         }
+        let input_wal = app.backend.wal_bytes().unwrap_or(wal);
+        let started = Instant::now();
         let result = stats
             .timing
             .checkpoint
             .measure(|| session.run(|db| checkpoint_db(db, defer)));
+        let elapsed = started.elapsed();
         let mut s = self.stats.lock().unwrap();
+        s.checkpoint_wal = input_wal;
         if result.is_err() {
             s.checkpoint_failures += 1;
         } else {
             s.last_checkpoint = Some(Instant::now());
+            s.checkpoint_elapsed = elapsed;
             s.deferred_merges = if defer {
                 s.deferred_merges.saturating_add(1)
             } else {
@@ -533,6 +557,10 @@ impl Tiering {
             s.started = now();
         }
         let result = session.run(|db| self.step(db, folder, app, now() / HOUR));
+        app.writer
+            .stats
+            .archive_active
+            .store(false, Ordering::Relaxed);
         let mut s = self.stats.lock().unwrap();
         s.running = false;
         s.finished = now();
@@ -584,7 +612,7 @@ impl Tiering {
                     verify(db, folder, part)?;
                 }
             }
-            ranges.publish(disk, true);
+            ranges.publish(disk, None);
             return Ok((None, 0, 0, true));
         }
         if !self.managed() {
@@ -672,7 +700,11 @@ impl Tiering {
             if changed {
                 parts.sort_unstable_by_key(|p| p.hour);
                 let publishing = Instant::now();
-                publish(folder, &parts, ranges)?;
+                timing.publish_start_ms = now();
+                // Retention can also retire older hours in this transaction.
+                let end = hour.map_or(expire, |h| (h + 1).max(expire)) * HOUR;
+                publish(folder, &parts, ranges, end)?;
+                timing.publish_end_ms = now();
                 timing.publish_us = publishing.elapsed().as_micros() as u64;
             }
             if timing.checkpoint_mib > 0 && moved > 0 {
@@ -683,9 +715,9 @@ impl Tiering {
         })?;
         // An overlapping reader can still have seen the hot copy between
         // manifest publication and commit. Invalidate in-flight fills too.
-        if hour.is_some() {
+        if let Some(hour) = hour {
             timing.committed(committing);
-            ranges.clear_pages();
+            ranges.moved_through((hour + 1) * HOUR);
             for chunk in follow_up {
                 let deleted = db.transaction(|db| {
                     if !chunk.delete_if_unchanged(db, &mut timing)? {
@@ -697,7 +729,7 @@ impl Tiering {
                 })?;
                 if deleted {
                     timing.committed(committing);
-                    ranges.clear_pages();
+                    ranges.moved_through((hour + 1) * HOUR);
                 }
             }
             timing.wal_after = app.backend.wal_bytes().unwrap_or(0);
@@ -778,9 +810,22 @@ fn save_hour(
     }
     let previous = previous.map(|p| p.source(folder)).transpose()?;
     let mut previous_cost = Duration::ZERO;
+    let paced = count > 1 && background_enabled(app);
+    if paced {
+        app.writer
+            .stats
+            .archive_active
+            .store(true, Ordering::Relaxed);
+    }
+    let before = crate::load(&app.writer.stats.telemetry_batches);
     for (i, path) in part.paths(folder)?.into_iter().enumerate() {
         ensure!(!path.try_exists()?, "duplicate generation");
         tier.throttle(app, previous_cost);
+        // COPY itself writes to the device before the explicit sync.
+        // Pace both separately; neither wait is part of the slice I/O cost.
+        if paced {
+            timing.copy_yield_us += tier.yield_before_commit(&app.writer.stats, before);
+        }
         let copying = Instant::now();
         let edge = |k: usize| hour * HOUR + HOUR * k as i64 / count as i64;
         let condition = format!(
@@ -806,19 +851,24 @@ fn save_hour(
             sql_path(&path)?
         ))?;
         let file = File::open(&path)?;
+        // A durable Parquet sync can occupy the same device as a foreground
+        // WAL commit. Prefer the gap just after the writer drains. Include
+        // this wait in export time, but not in the next slice's I/O budget.
+        let copy_cost = copying.elapsed();
+        if paced {
+            timing.sync_yield_us += tier.yield_before_commit(&app.writer.stats, before);
+        }
         let syncing = Instant::now();
         file.sync_all()?;
         let sync_us = syncing.elapsed().as_micros() as u64;
         timing.max_sync_us = timing.max_sync_us.max(sync_us);
         timing.sync_us += sync_us;
-        previous_cost = copying.elapsed();
+        previous_cost = copy_cost + syncing.elapsed();
         let bytes = file.metadata()?.len();
         if count > 1 {
             part.slices[i] = bytes;
         }
-        timing.max_slice_us = timing
-            .max_slice_us
-            .max(copying.elapsed().as_micros() as u64);
+        timing.max_slice_us = timing.max_slice_us.max(previous_cost.as_micros() as u64);
         part.bytes += bytes;
         tier.stats.lock().unwrap().done = i + 1;
     }
@@ -826,7 +876,7 @@ fn save_hour(
     Ok(part)
 }
 
-fn publish(folder: &Path, parts: &[Part], ranges: &EmptyRanges) -> Result<()> {
+fn publish(folder: &Path, parts: &[Part], ranges: &EmptyRanges, end: i64) -> Result<()> {
     let pending = folder.join(format!("manifest-{}.partial", nonce()?));
     let bytes = serde_json::to_vec(parts)?;
     ensure!(bytes.len() <= 4 * 1024 * 1024, "archive manifest too large");
@@ -838,7 +888,7 @@ fn publish(folder: &Path, parts: &[Part], ranges: &EmptyRanges) -> Result<()> {
     #[cfg(unix)]
     File::open(folder)?.sync_all()?;
     let archive = Archive::open(folder)?;
-    ranges.publish(archive, false);
+    ranges.publish(archive, Some(end));
     Ok(())
 }
 
@@ -900,6 +950,28 @@ mod tests {
             assert_eq!(row_count(db, "TRUE")?, 300002);
             Ok(())
         })
+    }
+
+    #[test]
+    fn slow_checkpoints_reduce_work_without_shortening_spacing() {
+        let now = Instant::now();
+        let mut s = Stats::default();
+        assert!(!s.checkpoint_plan(now, 1, WARMED_WAL).0);
+        s.warmed = true;
+        assert!(!s.checkpoint_plan(now, 1, WARMED_WAL - 1).0);
+        assert!(s.checkpoint_plan(now, 1, WARMED_WAL).0);
+        s.last_checkpoint = Some(now);
+        s.checkpoint_elapsed = SLOW_CHECKPOINT;
+        let due = now + CHECKPOINT_SPACING;
+        assert!(
+            !s.checkpoint_plan(due - Duration::from_millis(1), 2, SLOW_WAL)
+                .0
+        );
+        assert!(s.checkpoint_plan(due, 3, SLOW_WAL).0);
+        assert!(!s.checkpoint_plan(due, 4, SLOW_WAL - 1).0);
+        s.checkpoint_elapsed = Duration::from_millis(100);
+        assert!(!s.checkpoint_plan(due, 5, SLOW_WAL).0);
+        assert!(s.checkpoint_plan(due, 5, BACKGROUND_WAL).0);
     }
 
     #[test]

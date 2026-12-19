@@ -82,6 +82,7 @@ def run(args):
                      > cycle + s["logTiering"]["checkpointFailures"])
             tier = status()["logTiering"]
             assert not tier["checkpointFailures"]
+            assert tier["checkpointInputWalBytes"] > 0
             current = tier["deferredMergeCycles"]
             assert current == deferred + 1
             deferred = current

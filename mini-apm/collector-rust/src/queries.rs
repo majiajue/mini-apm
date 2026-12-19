@@ -255,25 +255,53 @@ pub fn trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
 }
 
 fn indexed_trace(db: Db<'_>, id: &str) -> Result<Option<Value>> {
-    let mut statement = db.conn.prepare_cached(r#"
+    let mut statement = db.conn.prepare_cached(
+        r#"
         WITH selected AS MATERIALIZED (
             SELECT * FROM spans WHERE trace_id=?
         )
-        SELECT to_json(struct_pack(service:=s.service,instance:=s.instance,spanId:=span_id,
-          parentId:=parent_id,kind:=kind,component:=component,name:=name,
-          startMicros:=start_micros,durationMicros:=duration_micros,error:=error,tags:=tags_json::JSON,
-          root:=root_span_id,lang:=coalesce(p.language,'unknown')))::VARCHAR
-        FROM selected s LEFT JOIN processes p ON p.service=s.service AND p.instance=s.instance
-        ORDER BY start_micros,s.service,s.instance,span_id"#)?;
+        SELECT s.service, s.instance, span_id, parent_id, kind, component, name,
+               start_micros, duration_micros, error, tags_json, root_span_id, p.language
+        FROM selected s LEFT JOIN processes p ON p.service=s.service AND p.instance=s.instance"#,
+    )?;
     let mut rows = statement.query([id])?;
-    let mut spans: Vec<Value> = Vec::new();
+    let mut spans = Vec::new();
     while let Some(row) = rows.next()? {
-        let body: String = row.get(0)?;
-        spans.push(serde_json::from_str(&body).context("invalid trace detail")?);
+        // Only tags contain JSON. Avoid formatting the entire span in DuckDB
+        // just to parse it again here, especially for single-span lookups.
+        let tags: String = row.get(10)?;
+        let tags: Value = serde_json::from_str(&tags).context("invalid trace tags")?;
+        spans.push(json!({
+            "service": row.get::<_, String>(0)?,
+            "instance": row.get::<_, String>(1)?,
+            "spanId": row.get::<_, String>(2)?,
+            "parentId": row.get::<_, Option<String>>(3)?,
+            "kind": row.get::<_, String>(4)?,
+            "component": row.get::<_, String>(5)?,
+            "name": row.get::<_, String>(6)?,
+            "startMicros": row.get::<_, i64>(7)?,
+            "durationMicros": row.get::<_, i64>(8)?,
+            "error": row.get::<_, bool>(9)?,
+            "tags": tags,
+            "root": row.get::<_, String>(11)?,
+            "lang": row.get::<_, Option<String>>(12)?.as_deref().unwrap_or("unknown")
+        }));
     }
     if spans.is_empty() {
         return Ok(None);
     }
+    // Match summary_trace's SQL order on the materialized response without
+    // allocating a DuckDB sort buffer on every cache miss.
+    spans.sort_unstable_by(|a, b| {
+        a["startMicros"]
+            .as_i64()
+            .cmp(&b["startMicros"].as_i64())
+            .then_with(|| {
+                let keys = ["service", "instance", "spanId"];
+                keys.map(|k| a[k].as_str())
+                    .cmp(&keys.map(|k| b[k].as_str()))
+            })
+    });
     let mut roots = Vec::new();
     let mut services = std::collections::BTreeMap::new();
     let mut fragments = std::collections::BTreeMap::new();
@@ -845,6 +873,17 @@ mod tests {
         assert_eq!(indexed["service"], "web");
         assert_eq!(indexed["durationMicros"], 50);
         assert!(!indexed.to_string().contains("sensitive"));
+        db.exec(r#"UPDATE spans SET start_micros=100, tags_json='{"unicode":"订单","nested":[true,3]}';
+            UPDATE traces SET start_micros=100;
+            INSERT INTO spans VALUES ('t','app','b','s','a','s','EXIT','http','other',100,1,false,'{}')"#)?;
+        let tied = indexed_trace(db, "t")?.unwrap();
+        assert_eq!(tied, summary_trace(db, "t")?.unwrap());
+        assert_eq!(tied["spans"][0]["spanId"], "a");
+        assert_eq!(tied["spans"][1]["spanId"], "j");
+        assert_eq!(tied["spans"][1]["tags"], json!({"db.type": "jdbc"}));
+        assert_eq!(tied["spans"][2]["spanId"], "s");
+        assert_eq!(tied["spans"][2]["tags"]["unicode"], "订单");
+        assert_eq!(tied["spans"][2]["tags"]["nested"], json!([true, 3]));
         db.exec("DELETE FROM spans WHERE span_id='s'")?;
         assert!(indexed_trace(db, "t")?.is_none());
         assert_eq!(trace(db, "t")?, summary_trace(db, "t")?);

@@ -1260,13 +1260,13 @@ fn runtime_status(state: &Collector, light: bool) -> Value {
                   "payloadTooLarge":load(&intake.oversized),"storageUnavailable":load(&intake.unavailable)}
     });
     if let Some(path) = path {
-        if light {
-            return data;
-        }
         data["writerWarmup"] =
             json!({"parallel":state.writer.parallel_warmup,"elapsedMs":state.writer.warmup_ms});
         data["writerWarmup"]["indexCheckpoint"] = stats.index_checkpoint.status();
         data["writerWarmup"]["indexProbeFailures"] = json!(load(&stats.index_probe_failures));
+        if light {
+            return data;
+        }
         data["writeStalls"] = stats.timing.write_stalls();
         data["fileSizeBytes"] = json!(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
         data["walSizeBytes"] = json!(state.backend.wal_bytes().unwrap_or(0));

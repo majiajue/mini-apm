@@ -32,6 +32,7 @@ enum Work {
 
 #[derive(Default)]
 pub struct Stats {
+    pub archive_active: std::sync::atomic::AtomicBool,
     pub index_checkpoint: crate::timing::Timing,
     pub index_probe_failures: AtomicU64,
     pub trace_cache: crate::trace_cache::TraceCache,
@@ -328,7 +329,7 @@ impl IndexWarmup {
         }
     }
 
-    fn due(&mut self, cost: Duration, batches: u64, depth: u64) -> bool {
+    fn due(&mut self, commit: Duration, batches: u64, depth: u64) -> bool {
         if self.remaining == 0 {
             return false;
         }
@@ -336,8 +337,8 @@ impl IndexWarmup {
             self.remaining = 0;
             return false;
         }
-        if cost >= Duration::from_millis(50) {
-            self.slow += cost;
+        if commit >= Duration::from_millis(50) {
+            self.slow += commit;
             self.quick = 0;
         } else {
             self.quick = self.quick.saturating_add(1);
@@ -381,20 +382,30 @@ fn run(
                 let bulk = matches!(&first, Work::Telemetry {items, ..}
                     if items.len() > 1 || items.iter().any(|(_, node)|
                         node.get("entries").and_then(Value::as_array).is_some_and(|v| v.len() >= 16)));
-                let deadline = queued
-                    + if bulk && !session.backend.remote() {
-                        // Let neighboring streams share a commit. Never add a
-                        // second delay if this batch already waited in the queue.
-                        flush.min(Duration::from_millis(if small_managed { 5 } else { 2 }))
+                let embedded_bulk = bulk && !session.backend.remote();
+                let normal = if embedded_bulk {
+                    flush.min(Duration::from_millis(if small_managed { 5 } else { 2 }))
+                } else {
+                    flush
+                };
+                // During a large move, give one neighboring request a little
+                // longer to share the WAL sync. Retain the original budget for
+                // all other peers and charge time already spent in the queue.
+                let mut deadline = queued
+                    + if embedded_bulk && stats.archive_active.load(Ordering::Relaxed) {
+                        flush.min(Duration::from_millis(10))
                     } else {
-                        flush
+                        normal
                     };
                 let mut batch = vec![first];
                 while batch.len() < max {
                     let result =
                         recv.recv_timeout(deadline.saturating_duration_since(Instant::now()));
                     match result {
-                        Ok(work @ Work::Telemetry { .. }) => batch.push(work),
+                        Ok(work @ Work::Telemetry { .. }) => {
+                            batch.push(work);
+                            deadline = queued + normal;
+                        }
                         Ok(action) => {
                             pending = Some(action);
                             break;
@@ -464,8 +475,11 @@ fn run(
                     }
                     if traces
                         && result.is_ok()
+                        // A slow row append, cache invalidation or mixed log
+                        // batch is not evidence of an expensive ART commit.
+                        && warmup.remaining > 0
                         && warmup.due(
-                            began.elapsed(),
+                            stats.timing.commit.last_elapsed(),
                             crate::load(&stats.telemetry_batches),
                             crate::load(&stats.depth),
                         )
@@ -564,6 +578,30 @@ mod tests {
         wave.remaining = 8;
         wave.opened -= Duration::from_secs(46);
         assert!(!wave.due(slow * 2, 0, 0));
+    }
+
+    #[test]
+    fn index_warmup_handles_quiet_intervals_between_commit_bursts() {
+        let mut wave = IndexWarmup {
+            opened: Instant::now(),
+            remaining: 8,
+            slow: Duration::ZERO,
+            quick: 0,
+        };
+        let fast = Duration::from_millis(3);
+        for batch in 0..20 {
+            assert!(!wave.due(fast, batch, 0));
+        }
+        // A fast startup before any cold commits must not disarm the probe.
+        assert!(wave.due(Duration::from_millis(800), 20, 0));
+        assert!(!wave.due(Duration::from_millis(150), 21, 0));
+        for batch in 22..38 {
+            assert!(!wave.due(fast, batch, 0));
+        }
+        // A quiet interval is not proof that all the cold pages are loaded.
+        assert_eq!(wave.remaining, 7);
+        assert!(wave.due(Duration::from_millis(900), 38, 0));
+        assert_eq!(wave.remaining, 6);
     }
 
     #[test]

@@ -196,6 +196,7 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
                     cp = health["storageTiming"].get("checkpoint", {})
                     if cp.get("count") and (not checkpoints or checkpoints[-1]["count"] != cp["count"]):
                         checkpoints.append(dict(count=cp["count"], lastUs=cp["lastUs"],
+                                                inputWalBytes=info.get("checkpointInputWalBytes"),
                                                 observedMs=samples[-1][0], failures=info["checkpointFailures"]))
                     if args.fixed_seconds and time.perf_counter() >= next_sample:
                         next_sample += 30
@@ -840,6 +841,11 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
                     result["fixed"]["blockSamples"] = block_samples
                 result["fixed"]["beforeLoad"] = {k: prior[k] for k in
                     ("checkpoint", "writeRows", "commit") if k in prior}
+                seed_cp = initial_status.get("writerWarmup", {}).get("indexCheckpoint")
+                final_cp = state.get("writerWarmup", {}).get("indexCheckpoint")
+                if seed_cp and final_cp:
+                    result["fixed"]["beforeLoad"]["indexCheckpoint"] = seed_cp
+                    result["fixed"]["loadIndexCheckpoints"] = final_cp["count"] - seed_cp["count"]
                 result["fixed"]["writeStalls"] = stall_windows(
                     state.get("writeStalls", {}), wall[0], write_samples, span_samples)
                 result["fixed"]["checkpointSamples"] = [
@@ -931,6 +937,17 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
                     lo, hi = move["startedMs"], move["finishedMs"]
                     move["during"] = window(lo, hi)
                     move["after5s"] = window(hi, hi + 5000)
+                    # Keep the original gate on the whole archive. Classify
+                    # requests by start time to localize stalls within it.
+                    timing = move.get("lastMove", {})
+                    start = timing.get("publishStartMs", 0)
+                    end = timing.get("publishEndMs", 0)
+                    if lo <= start <= end <= hi:
+                        move["stages"] = {
+                            "beforePublish": window(lo, start),
+                            "publish": window(start, end),
+                            "afterPublish": window(end, hi),
+                        }
                 result["archiveAndRecovery"] = {
                     label: summary([ms for ts, ms in data if any(
                         m["startedMs"] <= ts < m["finishedMs"] + 5000 for m in moves
