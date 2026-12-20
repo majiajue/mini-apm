@@ -361,6 +361,9 @@ impl Tiering {
     pub fn managed(&self) -> bool {
         self.hot > 0
     }
+    pub fn managed_folder(&self) -> Option<&Path> {
+        self.folder.as_deref().filter(|_| self.managed())
+    }
     pub fn period(&self) -> Option<Duration> {
         self.folder
             .as_ref()
@@ -546,6 +549,10 @@ impl Tiering {
         // Serialize maintenance across tenants, without occupying a reader
         // from the query pool or the application write queue.
         let _slot = MAINTENANCE.lock().unwrap();
+        if self.managed() && (app.data_disk.blocked() || app.archive_disk.blocked()) {
+            app.deferred_ticks.fetch_add(1, Ordering::Relaxed);
+            return Ok(Value::Null);
+        }
         let mut session = self.session.lock().unwrap();
         let session = session.as_mut().context("archive session unavailable")?;
         {

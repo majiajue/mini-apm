@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Concurrent HTTPS search on a private copy of an application or legacy log fixture."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing, contextmanager, nullcontext
 from http.client import HTTPSConnection
+import gc
 import gzip
 import hashlib
 import itertools
 import json
 import math
+import multiprocessing
 import os
 from pathlib import Path
 import random
@@ -106,14 +108,18 @@ def check_limits(result, write_ms, rss_mib, p99_ms=None, minute_ms=None, archive
             elif timing["p99Ms"] >= p99_ms:
                 failures.append(f"{key} full P99 {timing['p99Ms']} ms >= {p99_ms} ms")
     if minute_ms is not None:
-        if not result.get("intervals"):
-            failures.append("no write intervals")
-        for window in result.get("intervals", []):
+        seconds = result["fixed"]["seconds"]
+        hz = result["fixed"]["batchesPerSecondPerStream"]
+        windows = result.get("intervals", [])
+        if not windows or [w["startSec"] for w in windows] != list(range(0, seconds, 60)):
+            failures.append("missing or duplicate write intervals")
+        for window in windows:
+            expected = hz * min(60, seconds - window["startSec"])
             for key in ("logs", "spans"):
                 series = window.get(key, {})
                 label = f"{key} at {window['startSec']}s"
-                if not series.get("n"):
-                    failures.append(f"{label}: no samples")
+                if series.get("n") != expected:
+                    failures.append(f"{label}: expected {expected} scheduled samples")
                 elif series["p99Ms"] >= minute_ms:
                     failures.append(f"{label} P99 {series['p99Ms']} ms >= {minute_ms} ms")
     if archive_ms is not None:
@@ -123,6 +129,15 @@ def check_limits(result, write_ms, rss_mib, p99_ms=None, minute_ms=None, archive
                 failures.append(f"{key} archive: no samples")
             elif series["p99Ms"] >= archive_ms:
                 failures.append(f"{key} archive P99 {series['p99Ms']} ms >= {archive_ms} ms")
+        if not result.get("moves"):
+            failures.append("no individual archive windows")
+        for index, move in enumerate(result.get("moves", []), 1):
+            for key in ("logs", "spans"):
+                series = move.get("during", {}).get(key, {})
+                if not series.get("n"):
+                    failures.append(f"{key} archive #{index}: no samples")
+                elif series["p99Ms"] >= archive_ms:
+                    failures.append(f"{key} archive #{index} P99 {series['p99Ms']} ms >= {archive_ms} ms")
     if rss_mib is not None:
         peak = max(result["startupSampleRssMiB"], result.get("warmupSampleRssMiB", 0),
                    result["peakRssMiB"], result.get("idleSampleRssMiB", 0))
@@ -132,7 +147,144 @@ def check_limits(result, write_ms, rss_mib, p99_ms=None, minute_ms=None, archive
         raise RuntimeError(", ".join(failures))
 
 
-def exercise(args, proc, connect, tokens, out, sampler, warmed):
+def writer_clock():
+    # An OS-wide epoch even on macOS with Python 3.9, where perf_counter()
+    # may use a different origin in each spawned process.
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def run_fixed_writer(channel, acknowledged, port, ca, token, end, seconds, hz):
+    """Own the eight write connections and their timers outside the search GIL."""
+    context = ssl.create_default_context(cafile=str(ca))
+    lanes = 4
+    stop = threading.Event()
+    pauses = []
+    gc_started = None
+
+    def record_gc(event, info):
+        nonlocal gc_started
+        now = writer_clock()
+        if event == "start":
+            gc_started = now
+        elif gc_started is not None and now - gc_started >= 0.010:
+            pauses.append((gc_started, now, info["generation"]))
+
+    def ready():
+        nonlocal origin
+        channel.send("ready")
+        if not channel.poll(60):
+            raise TimeoutError("query start signal missing")
+        origin = channel.recv()
+
+    origin = None
+    gate = threading.Barrier(2 * lanes, action=ready, timeout=45)
+
+    def stream(lane, trace):
+        timed = []
+        with closing(HTTPSConnection("127.0.0.1", port, context=context, timeout=30)) as client:
+            client.connect()
+            gate.wait()
+            for batch in range(lane, seconds * hz, lanes):
+                due = origin + batch / hz
+                if stop.wait(max(0, due - writer_clock())):
+                    break
+                awake = writer_clock()
+                offset = batch * 1000 // hz
+                ts = end + offset
+                if trace:
+                    items = [gzip.decompress(helpers["make_trace"](i, (ts - i) * 1000, 8))
+                             for i in range(batch * 4, batch * 4 + 4)]
+                    body = gzip.compress(b"[" + b",".join(items) + b"]", compresslevel=1)
+                    path = "/v1/traces"
+                    headers = helpers["GZIP_HEADERS"] | {"x-mini-trace-batch": "1"}
+                else:
+                    entries = [
+                        dict(eventId=f"{i+1:064x}", timestamp=ts, service="orders",
+                             instance="app-1", logger="demo.orders.Worker", level="INFO",
+                             message=f"订单处理步骤 batch={batch} row={i}")
+                        for i in range(batch * 32, batch * 32 + 32)
+                    ]
+                    path = "/v1/application-logs"
+                    headers = {"Content-Type": "application/json"}
+                    body = json.dumps({"entries": entries}).encode()
+                sending = writer_clock()
+                status, reply, _ = helpers["request"](client, "POST", path, token, body, headers)
+                if status != 200 or reply != b"ok":
+                    raise RuntimeError(f"{path} batch {batch} failed: HTTP {status}")
+                if not trace:
+                    with acknowledged.get_lock():
+                        acknowledged.value = max(ts, acknowledged.value)
+                received = writer_clock()
+                timed.append(((received - due) * 1000, offset, due, awake, sending, received))
+        return timed
+
+    gc.callbacks.append(record_gc)
+    try:
+        with ThreadPoolExecutor(max_workers=2 * lanes) as pool:
+            streams = {pool.submit(stream, lane, name == "spans"): name
+                       for name in ("logs", "spans") for lane in range(lanes)}
+            try:
+                for job in as_completed(streams):
+                    channel.send((streams[job], job.result()))
+            finally:
+                stop.set()
+                gate.abort()
+    finally:
+        gc.callbacks.remove(record_gc)
+    channel.send((origin, pauses))
+    channel.close()
+
+
+@contextmanager
+def fixed_writer(port, ca, token, end, seconds, hz):
+    # Never fork the Collector sampler or inherit its open TLS connections.
+    ctx = multiprocessing.get_context("spawn")
+    acknowledged = ctx.Value("q", 0)
+    parent, child = ctx.Pipe()
+    process = ctx.Process(target=run_fixed_writer,
+                          args=(child, acknowledged, port, ca, token, end, seconds, hz))
+    process.start()
+    child.close()
+    try:
+        if not parent.poll(60) or parent.recv() != "ready":
+            raise RuntimeError("write process did not initialize")
+        yield parent, process, acknowledged
+    finally:
+        parent.close()
+        if process.is_alive():
+            process.terminate()
+        process.join(5)
+        if process.is_alive():
+            process.kill()
+            process.join()
+
+
+def receive_writes(pipe, process, timeout):
+    stages = {"logs": [], "spans": []}
+    deadline = time.monotonic() + timeout
+    while True:
+        if not pipe.poll(max(0, deadline - time.monotonic())):
+            raise TimeoutError("write process timed out")
+        try:
+            key, data = pipe.recv()
+        except EOFError as error:
+            raise RuntimeError("write process exited without complete results") from error
+        if key in stages:
+            stages[key].extend(data)
+        else:
+            process.join(5)
+            if process.exitcode != 0:
+                raise RuntimeError(f"write process exit code {process.exitcode}")
+            return stages, key, data
+
+
+def stage_summary(timed):
+    return dict(wakeDelay=summary([(r[3] - r[2]) * 1000 for r in timed]),
+                prepare=summary([(r[4] - r[3]) * 1000 for r in timed]),
+                request=summary([(r[5] - r[4]) * 1000 for r in timed]))
+
+
+def exercise(args, proc, connect, tokens, out, sampler, warmed, port):
     tier = args.tier_start_ms
     end = (tier or START) + args.hours * HOUR
     samples, trace_samples, write_samples, search_samples, moves = [], [], [], [], []
@@ -429,55 +581,17 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
     done = threading.Event()
     starts, completions = [], []
     fixed = args.fixed_seconds
-    # Four sockets per stream, with bounded catch-up and no coordinated omission.
-    lanes = 4 if fixed else 0
     sequence = itertools.count()
-    acknowledged = [0]
-    latest_lock = threading.Lock()
-    delays = []
     wall = []
 
     def begin():
         warmed.set()
         wall.append(time.time_ns() // 1000000)
         starts.append(time.perf_counter())
+        if fixed:
+            pipe.send(writer_clock())
 
-    gate = threading.Barrier(args.clients + 1 + 2 * lanes + int(args.aiops), action=begin, timeout=45)
-
-    def fixed_stream(lane, trace):
-        with closing(connect()) as client:
-            client.connect()
-            gate.wait()
-            for batch in range(lane, fixed * args.batch_hz, lanes):
-                due = starts[0] + batch / args.batch_hz
-                if done.wait(max(0, due - time.perf_counter())):
-                    return
-                offset = batch * 1000 // args.batch_hz
-                ts = end + offset
-                if trace:
-                    items = [gzip.decompress(helpers["make_trace"](i, (ts - i) * 1000, 8))
-                             for i in range(batch * 4, batch * 4 + 4)]
-                    body = gzip.compress(b"[" + b",".join(items) + b"]", compresslevel=1)
-                    delays.append((time.perf_counter() - due) * 1000)
-                    status, reply, _ = helpers["request"](
-                        client, "POST", "/v1/traces", tokens["default"]["ingest"],
-                        body, helpers["GZIP_HEADERS"] | {"x-mini-trace-batch": "1"})
-                    assert status == 200 and reply == b"ok", status
-                    sink = span_samples
-                else:
-                    entries = [
-                        dict(eventId=f"{i+1:064x}", timestamp=ts, service="orders",
-                             instance="app-1", logger="demo.orders.Worker", level="INFO",
-                             message=f"订单处理步骤 batch={batch} row={i}")
-                        for i in range(batch * 32, batch * 32 + 32)
-                    ]
-                    delays.append((time.perf_counter() - due) * 1000)
-                    call(client, "/v1/application-logs", {"entries": entries}, role="ingest")
-                    with latest_lock:
-                        acknowledged[0] = max(ts, acknowledged[0])
-                    sink = write_samples
-                sink.append((wall[0] + offset, (time.perf_counter() - due) * 1000))
-
+    gate = threading.Barrier(args.clients + 1 + int(args.aiops), action=begin, timeout=45)
 
     span_samples = []
     initial_cache = json.loads(call_status)["emptyLogRanges"]["pageCache"] if args.span_writes else None
@@ -544,7 +658,7 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
             gate.wait()
             for step in (itertools.count() if fixed else range(args.rounds)):
                 elapsed = time.perf_counter() - starts[0]
-                if fixed and elapsed >= fixed:
+                if fixed and (elapsed >= fixed or done.is_set()):
                     break
                 i = next(sequence) if fixed else index + step * args.clients
                 name, query = filters(
@@ -596,8 +710,7 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
                     query.update(fromMs=str(start_ms + delta), toMs=str(end + delta))
                     # A first page must include at least the latest batch known
                     # to be committed at the start of this window.
-                    with latest_lock:
-                        floor = acknowledged[0]
+                    floor = acknowledged.value
                 if args.large_vocabulary and i % 64 == 22:
                     # One rare, changing key per 64 requests. The first occurrence
                     # is in the cold or hot tier, the last one is always hot.
@@ -683,13 +796,15 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
                         assert row["status"] == 500 and query["q"] in row["path"]
         return times
 
-    with ThreadPoolExecutor(max_workers=args.clients + 4 + 2 * lanes) as pool:
+    fixed_run = (fixed_writer(port, out / "tls/ca.pem", tokens["default"]["ingest"],
+                              end, fixed, args.batch_hz) if fixed else nullcontext())
+    with fixed_run as child, ThreadPoolExecutor(max_workers=args.clients + 4) as pool:
         rss = pool.submit(sample, done, True)
         tracer = pool.submit(trace_reads)
         if args.aiops:
             monitor = pool.submit(monitor_aiops)
         if fixed:
-            streams = [pool.submit(fixed_stream, i, t) for t in (True, False) for i in range(lanes)]
+            pipe, process, acknowledged = child
         else:
             writer = pool.submit(write)
             if args.span_writes:
@@ -697,15 +812,22 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
         try:
             work = [pool.submit(worker, i) for i in range(args.clients)]
             gate.wait()
-            rows = [row for job in work for row in job.result()]
             if fixed:
-                for stream in streams:
-                    stream.result()
+                stages, writer_start, pauses = receive_writes(pipe, process, fixed + 60)
+            rows = [row for job in work for row in job.result()]
             seconds = time.perf_counter() - starts[0]
         finally:
             done.set()
         if fixed:
-            assert len(span_samples) == len(write_samples) == fixed * args.batch_hz
+            delays = []
+            for name, samples_out in (("logs", write_samples), ("spans", span_samples)):
+                timed = sorted(stages[name], key=lambda row: row[1])
+                if len(timed) != fixed * args.batch_hz or any(
+                    row[1] != i * 1000 // args.batch_hz for i, row in enumerate(timed)
+                ):
+                    raise RuntimeError(f"{name}: missing or duplicate scheduled batches")
+                samples_out.extend((wall[0] + offset, elapsed) for elapsed, offset, *_ in timed)
+                delays.extend((row[4] - row[2]) * 1000 for row in timed)
             writes = [ms for _, ms in write_samples]
         else:
             if args.span_writes:
@@ -822,6 +944,9 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
             n = len(span_samples) * (4 if fixed else 1)
             if fixed:
                 result["fixed"] = dict(seconds=fixed, batchesPerSecondPerStream=args.batch_hz,
+                    collectorPid=proc.pid, queryPid=os.getpid(), writerPid=process.pid,
+                    writerExitCode=process.exitcode,
+                    writeStages={name: stage_summary(timed) for name, timed in stages.items()},
                     logsPerBatch=32, spansPerBatch=32, startDelay=summary(delays),
                     logsPerSecond=round(len(writes)*32/seconds, 2),
                     telemetryBatches=state["telemetryBatches"], timing=state["telemetryTiming"],
@@ -936,6 +1061,10 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
                 for move in moves:
                     lo, hi = move["startedMs"], move["finishedMs"]
                     move["during"] = window(lo, hi)
+                    move["writeStages"] = {
+                        name: stage_summary([r for r in timed if lo <= wall[0] + r[1] < hi])
+                        for name, timed in stages.items()
+                    }
                     move["after5s"] = window(hi, hi + 5000)
                     # Keep the original gate on the whole archive. Classify
                     # requests by start time to localize stalls within it.
@@ -962,6 +1091,26 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
                     result["worstBatch"][label] = dict(
                         startOffsetMs=ts-wall[0], receiptOffsetMs=round(ts-wall[0]+ms, 2),
                         phase=phase(ts), elapsedMs=round(ms, 2))
+                # Bound the report, keeping at least the slowest batch in each
+                # stream even if all scheduled requests met the latency target.
+                result["fixed"]["slowBatches"] = {}
+                for name, timed in stages.items():
+                    detail = []
+                    for elapsed, offset, due, awake, sending, received in sorted(timed, reverse=True)[:32]:
+                        if detail and elapsed < 100:
+                            break
+                        gc_ms = sum(max(0, min(received, stop) - max(due, begin)) * 1000
+                                    for begin, stop, _ in pauses)
+                        detail.append(dict(startOffsetMs=offset, phase=phase(wall[0] + offset),
+                            elapsedMs=round(elapsed, 3), wakeDelayMs=round((awake-due)*1000, 3),
+                            prepareMs=round((sending-awake)*1000, 3),
+                            requestMs=round((received-sending)*1000, 3), clientGcOverlapMs=round(gc_ms, 3)))
+                    result["fixed"]["slowBatches"][name] = dict(
+                        atLeast100Ms=sum(t[0] >= 100 for t in timed), samples=detail)
+                result["fixed"]["clientGcPauses"] = [
+                    dict(startOffsetMs=round((begin-writer_start)*1000, 3),
+                         elapsedMs=round((stop-begin)*1000, 3), generation=generation)
+                    for begin, stop, generation in pauses]
                 result["worstScheduledMs"] = {
                     label: round(max(ms for _, ms in data), 2)
                     for label, data in (("logs", write_samples), ("spans", span_samples))
@@ -969,6 +1118,7 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
     if args.aiops:
         result["aiops"] = {kind: summary(values) for kind, values in ai_times.items()}
         result["aiops"]["seedTraces"] = extra_traces
+    result["diskGuard"] = state.get("diskGuard")
     (out / "result.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result), flush=True)
     if tier:
@@ -989,6 +1139,8 @@ def exercise(args, proc, connect, tokens, out, sampler, warmed):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    if not __debug__:
+        parser.error("benchmark checks require assertions")
     for name in ("binary", "fixture", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--profile", choices=("demo", "expanded"), default="demo")
@@ -1052,7 +1204,7 @@ def main():
     parser.add_argument("--max-minute-write-p99-ms", type=int,
                         help="Check both streams in every minute, including a partial final minute")
     parser.add_argument("--max-archive-write-p99-ms", type=int,
-                        help="Check both streams across all archive windows combined")
+                        help="Check both streams in each archive window and across all windows combined")
     parser.add_argument("--max-rss-mib", type=int,
                         help="Require sampled Collector RSS at startup and under load below this value")
     parser.add_argument("--mixed-trace-ids", action="store_true",
@@ -1192,7 +1344,7 @@ def main():
             warmed = threading.Event()
             with ThreadPoolExecutor(max_workers=1) as sampler:
                 try:
-                    exercise(args, proc, connect, tokens, out, sampler, warmed)
+                    exercise(args, proc, connect, tokens, out, sampler, warmed, port)
                 finally:
                     warmed.set()
         finally:

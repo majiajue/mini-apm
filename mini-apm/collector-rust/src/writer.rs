@@ -213,6 +213,10 @@ impl Writer {
         ))
     }
 
+    pub fn running(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| !w.is_finished())
+    }
+
     pub fn used_bytes(&self) -> usize {
         self.bytes - self.budget.available_permits()
     }

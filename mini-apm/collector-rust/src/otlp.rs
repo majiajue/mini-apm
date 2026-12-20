@@ -165,6 +165,7 @@ async fn receive(app: App, request: Request, signal: Signal) -> Response {
 }
 
 async fn store(app: &App, request: Request, signal: Signal, format: Format, gzip: bool) -> Api {
+    app.check_disk()?;
     let permit = app.decode.acquire().await?;
     let max = app.max_body;
     let bytes = wire_body(request, gzip, max).await?;
@@ -187,6 +188,7 @@ async fn store(app: &App, request: Request, signal: Signal, format: Format, gzip
         return Err(ApiError::Limit);
     }
     if !items.is_empty() {
+        app.check_disk()?;
         app.writer
             .submit_batch(items, size)
             .await

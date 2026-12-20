@@ -1125,6 +1125,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "hex",
+ "libc",
  "opentelemetry-proto",
  "prost",
  "regex",

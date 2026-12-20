@@ -94,11 +94,57 @@ collector-rust/target/release/mini-apm-collector 7072 data/collector-rust
 
 ```bash
 DUCKDB_LIB_DIR=/absolute/path/to/duckdb-shared-libs bash scripts/package-rust.sh dist/collector-local
+(cd dist/collector-local && shasum -a 256 -c SHA256SUMS)  # Linux 也可使用 sha256sum -c SHA256SUMS
 # 配置上述 TLS 和租户环境变量后执行
 dist/collector-local/mini-apm-collector 7072 data/collector-rust
 ```
 
 7072 默认监听 `127.0.0.1:7072`，在进程内终止 TLS，要求证书链和私钥，握手超时 5 秒。为客户端实际使用的 DNS 名称或 IP 签发证书，将签发 CA 配置到客户端信任链。Java 可给探针所在 JVM 配置 `javax.net.ssl.trustStore`，Node.js 可设 `NODE_EXTRA_CA_CERTS`，Python 探针和日志脚本可设 `MINI_COLLECTOR_CA_FILE`，日志脚本也支持 `--ca-file`。部署私钥和租户配置文件时仅授权给 Collector 运行账号。固定文件模式下，证书和凭据更新后依序重启进程。
+
+离线包包含收集端、配套 DuckDB 动态库、项目 LICENSE、停机备份脚本和 SHA256SUMS。下文的 `python3 scripts/collector-snapshot.py` 在包内改为 `python3 collector-snapshot.py`。构建机和目标机应分别核对来自可信交付渠道的校验清单。
+
+### 磁盘保护和就绪检查
+
+Rust 内嵌模式在 Linux 和 macOS 上默认检查数据文件与托管归档目录的可用空间。用 `MINI_DATA_MIN_FREE_MIB` 和 `MINI_ARCHIVE_MIN_FREE_MIB` 分别设置门槛，单位为 MiB，默认均为 512，0 表示关闭对应检查。按写入峰值、最大归档分区、WAL、临时文件和运维响应时间预留空间。两个目录共用卷时可提高归档门槛，让归档先暂停。请单独监控审计卷、外部归档和 Quack 存储机。
+
+配置好 TLS 和租户查询凭据后，负载均衡器可按租户轮询 `GET /api/system/ready`。下例中的凭据文件仅供运行账号读取，第一行是 `Authorization: Bearer <查询令牌>`。所有正常鉴权的就绪请求沿用查询审计，按需设置探测频率。
+
+```bash
+curl --fail --cacert "$CA_FILE" --header "@$QUERY_HEADER_FILE" "$BASE/api/system/ready"
+curl --fail --cacert "$CA_FILE" --header "@$QUERY_HEADER_FILE" "$BASE/api/system/status?light=true" | jq .diskGuard
+```
+
+| 现象 | 行为与处置 |
+| --- | --- |
+| 就绪返回 200 | 租户写线程存活且数据盘检查允许上报。另行核对队列、最近写入、查询与远程连接。 |
+| 就绪返回 503 | 检查审计可用性、`writerRunning` 和 `data.reason`。避免使用此接口触发容器反复重启。 |
+| `reason=low` | 可用空间低于 `minBytes`。扩容或处理经确认可释放的空间，达到 `resumeBytes` 后自动恢复。不要删除 WAL、数据库、审计记录或已发布的分片。 |
+| `unavailable` 或 `stale` | 核查挂载点、原目录及数据文件身份、权限和 I/O 延迟。采样间隔约 2 秒，样本满 10 秒过期。 |
+| `rejectedRequests` 增长 | 数据盘保护拒绝新遥测，客户端收到 503 和 `Retry-After: 1`。保留原 ID 并使用有界重试。该请求还计入 `ingest.storageUnavailable`。 |
+| `deferredTierTicks` 增长 | 任一盘受限都会暂停新托管归档及该轮过期清理。检查 `archive.reason`，观察热表增长、恢复后的 `logTiering.movedRows` 和失败计数。 |
+
+采样不锁定空间，启动迁移、已入队的写入、已开始的归档和其他进程仍能消耗容量。遇到真实磁盘错误，应先保留数据库和 WAL，核实最近确认的批次，恢复后再从持久化副本验证。两个独立 HTTPS 演练使用新目录，不需要填满磁盘。
+
+```bash
+python3 scripts/check-disk-guard.py --binary "$bin" --output "$out/guard"
+python3 scripts/check-collector-snapshot.py --binary "$bin" --output "$out/recovery"
+```
+
+### 离线备份和恢复
+
+适用于 Linux 或 macOS 的本机内嵌 DuckDB 和托管归档，使用 Python 3.9+ 标准库。先停止上报、停止服务管理器自动拉起和其他目录写入者，向收集端发送 TERM 并等待进程完全退出。核对数据目录、归档根目录和预期租户，确认它们属于同一部署。只使用受信任的本机目录，输出父目录应已存在，并有足够容量和访问限制。
+
+```bash
+python3 scripts/collector-snapshot.py backup --data "$DATA" --archive-root "$COLD" --output "$BACKUP"
+# 将上一步输出中的 digest 独立存入变更记录，恢复时从该记录读取 DIGEST
+python3 scripts/collector-snapshot.py verify --snapshot "$BACKUP/snapshot" --digest "$DIGEST"
+python3 scripts/collector-snapshot.py restore --snapshot "$BACKUP/snapshot" --digest "$DIGEST" --output "$RESTORE"
+```
+
+- 只有完全未使用冷存储的部署才用 `--hot-only` 替换 `--archive-root "$COLD"`。托管模式要求每个发现的租户都有清单。检查输出的 `tenants`、`managed` 和文件数。脚本无法识别错误配对但租户 ID 一致的两个源目录。
+- 运行库锁冲突、遗留 WAL、软链接、硬链接、缺片或校验不一致均中止。异常退出过的库应先在完整副本上恢复并正常关库。每次使用全新输出目录，失败残留的 `.partial` 不可用于恢复。保留原件，单独保护快照、摘要和异机副本。
+- 恢复到 `$RESTORE/snapshot/data` 和 `$RESTORE/snapshot/archive`。在隔离端口上使用配套版本、正确租户配置和新审计路径，核对就绪、冷热日志、链路与告警。复验期间先关闭自动过期，使用原有热窗口。启动会改变恢复副本，后续校验使用保存的原快照。
+- 另行备份租户配置、令牌、证书、审计文件及集中归档断点。这些文件不随数据快照复制。校验摘要用于发现内容变化，需配合独立可信的摘要记录、访问控制和加密。在线备份、跨机自动切换、Quack 和外部只读归档不在此脚本范围内。
 
 ### 告警队列与写入耗时
 
@@ -881,7 +927,7 @@ python3 scripts/benchmark-log-search.py --binary "$BINARY" --fixture "$work/rich
 
 #### 固定速率滚动窗口
 
-沿用上一节的测试库和起始时间。使用独立目录，预留完整的预热、压测、归档和结束校验时间，避免跨 UTC 整点。自动分层按当前整点选取三小时历史日志，跨整点会额外移走一小时，脚本将拒绝该轮。
+沿用上一节的测试库和起始时间。使用独立目录，预留完整的预热、压测、归档和结束校验时间。启动时将前三小时设为待归档范围，跨 UTC 整点后会增加一个符合归档条件的小时。每轮维护最多处理一个小时。若额外维护导致归档量偏离 300 万行，脚本将拒绝该轮。
 
 ```bash
 python3 scripts/benchmark-log-search.py --binary "$BINARY" --fixture "$work/rich.duckdb" \
@@ -980,9 +1026,31 @@ python3 scripts/benchmark-log-search.py --binary "$bin" --fixture "$work/rich.du
 
 对比链路详情性能时，在 10 小时的 ApplicationLogSeed 固定速率测试中加上 `--mixed-trace-ids`，分别设置 `--trace-cache-kib 0` 和 `--trace-cache-kib 1024`。采样线程交替请求预热日志页中的链路和从百万条夹具中按互质步长选出的链路。`traceGroups.repeat` 与 `traceGroups.distinct` 分别记录两组的全程和归档窗口分位数。这是访问模式分组，实际命中与未命中计数见 `traceDetailCache`，压测脚本已扣除预热。不开启混合选项时沿用重复访问模式。
 
-对短时延迟有要求时，加上 `--max-minute-write-p99-ms 100 --max-archive-write-p99-ms 100`。前者检查从压测开始划分的每 60 秒及最后不足一分钟的窗口，后者合并全部归档窗口。日志和 Span 两路独立判定，任一路缺少样本或 P99 达到限值均失败。先写出 `result.json` 再判断门限。小窗口的 P99 可能就是最大值，解读时同时查看样本量。
+对短时延迟有要求时，加上 `--max-minute-write-p99-ms 100 --max-archive-write-p99-ms 100`。前者检查从压测开始划分的每 60 秒及最后不足一分钟的窗口，按固定速率核对窗口顺序和应有批数。后者同时检查单次归档和合并归档窗口。日志和 Span 两路独立判定，任一路缺少样本或 P99 达到限值均失败。先写出 `result.json` 再判断门限。小窗口的 P99 可能就是最大值，解读时同时查看样本量。
+
+固定速率模式自动启动独立写入进程，需使用支持 `CLOCK_MONOTONIC` 的 Linux 或 macOS。两条定时上报流共用写入进程。主进程仍执行查询、链路探测、AIOps 场景和采样。只用测试租户上报凭据向写入进程传参，令牌不进入命令行或报告。八条上报连接预先建连后再统一发令。固定速率下每个计划发送时刻都要收到成功回执，客户端唤醒延迟仍计入总耗时。
+
+```bash
+# 短验收会单独启动 HTTPS 实例并验证中途失去写入进程时拒绝出具成功结果
+python3 scripts/check-split-writer.py --binary "$bin" --output "$out/split-check"
+# 使用前文的十小时大词表夹具和全新输出目录
+python3 scripts/benchmark-log-search.py --binary "$bin" --fixture "$work/rich.duckdb" \
+  --tier-start-ms "$start" --application --hours 10 --window 10 --clients 32 \
+  --hint-hours 12 --unique-misses --segmented --span-writes --large-vocabulary \
+  --fixed-seconds 600 --batch-hz 10 --tier-interval 165 --duckdb-mb 512 --aiops \
+  --sample-blocks --mixed-trace-ids --trace-cache-kib 1024 \
+  --max-write-p99-ms 100 --max-minute-write-p99-ms 100 --max-archive-write-p95-ms 100 \
+  --max-archive-write-p99-ms 100 --max-rss-mib 500 --output "$out/mixed"
+python3 scripts/check-mixed-result.py --require-split "$out/mixed/result.json"
+```
+
+`--require-split` 要求 `fixed.queryPid`、`fixed.writerPid`、`fixed.collectorPid` 均为不同的正整数，`writerExitCode` 为 0。全程的 `fixed.writeStages` 和每次归档的 `moves[].writeStages` 分别核对两路 `wakeDelay`、`prepare`、`request` 样本数。按各自分布观察延迟来源，采用计划发送至回执的原始 P99 决定是否达标。历史单进程报告可省略此参数复查，输出 `splitWriter=false`。
+
+固定验收使用 1000 万条应用日志、100 万条历史链路、32 并发、600 秒、每路每秒 10 批，每批 32 行，另加 `--sample-blocks --mixed-trace-ids --aiops`。完成后执行 `python3 scripts/check-mixed-result.py "$out/mixed/result.json"`，复核负载、归档、检查点、查询、写入、排队、最终行数、每路全程及各窗口写入 P99 < 100 ms 和四阶段采样 RSS < 500 MiB。脚本返回非零表示失败。可按目标机约定增加 `--min-search-qps`、`--max-trace-p95-ms` 和 `--max-archive-trace-p95-ms`。旧报告的 `diskGuardRecorded=false` 表示没有容量保护证据。仍需另做关库哈希核验和恢复演练。
 
 - `fixed.warmupMs` 从服务就绪算到并发压测开始，含功能检查和可选异常检测数据准备。`fixed.beforeLoad` 是开始前的存储阶段累计值。
+- `fixed.slowBatches` 分别统计从计划时刻到回执耗时至少 100 ms 的日志及 Span 批次，列出最慢 32 条，全部达标时仍保留每路最慢一条。`wakeDelayMs` 是压测端从计划时刻到线程被唤醒的延迟，`prepareMs` 包括编码和准备请求体，`requestMs` 从调用 HTTP 客户端到读完回执及客户端记账。后者仍包含客户端调度和网络耗时。`startDelay` 现在两路均计算到请求体准备完成。各阶段不从端到端 P99 扣除。
+- `fixed.clientGcPauses` 只观察 Python 写入子进程耗时至少 10 ms 的垃圾回收，不改变垃圾回收策略。`clientGcOverlapMs` 是慢批次与这些时间段的重叠量。离线报告 `worstBatchCheckpoints` 按计划时刻至收到响应的整段时间检查与已记录检查点的交集。重叠用于定位候选原因，不能独立证明因果关系。
 - `fixed.writeStalls` 来自同机完整状态。负的 `endOffsetMs` 表示在并发阶段开始前已结束。每次后台检查点还按计划发出时刻落在该区间的样本，分别统计 `logs` 和 `spans` 的端到端延迟。时间戳精度为毫秒，系统时钟跳变会影响对齐。旧版收集端缺少明细时该对象为空。
 
 生产部署希望隔离审计时，使用 `MINI_AUDIT_LOG` 指向独立持久卷的 JSONL 文件。改路径前须核对归档器源路径与已有断点，保留旧审计文件，完成旧文件的归档校验。压测使用的临时目录仅供隔离测试。

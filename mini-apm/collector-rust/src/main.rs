@@ -6,6 +6,7 @@ mod audit;
 mod auth;
 mod database_alerts;
 mod db;
+mod disk;
 mod host_io;
 mod host_process;
 mod host_sources;
@@ -91,6 +92,7 @@ struct Intake {
     invalid: AtomicU64,
     oversized: AtomicU64,
     unavailable: AtomicU64,
+    disk_rejected: AtomicU64,
 }
 
 // Separate per-tenant gates bound decode and query work, including pending admissions.
@@ -174,6 +176,9 @@ struct Collector {
     max_body: usize,
     started: i64,
     intake: Intake,
+    data_disk: disk::Guard,
+    archive_disk: disk::Guard,
+    deferred_ticks: AtomicU64,
 }
 
 impl Collector {
@@ -210,6 +215,9 @@ impl Collector {
             .try_send(reader)
             .map_err(|_| anyhow::anyhow!("reader pool initialization failed"))?;
         Ok(Self {
+            data_disk: disk::Guard::new(backend.path(), "MINI_DATA_MIN_FREE_MIB")?,
+            archive_disk: disk::Guard::new(tiering.managed_folder(), "MINI_ARCHIVE_MIN_FREE_MIB")?,
+            deferred_ticks: AtomicU64::default(),
             tenant,
             backend,
             writer,
@@ -239,6 +247,14 @@ impl Collector {
             started: now(),
             intake: Intake::default(),
         })
+    }
+
+    fn check_disk(&self) -> Result<(), ApiError> {
+        if self.data_disk.blocked() {
+            self.intake.disk_rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(ApiError::Busy);
+        }
+        Ok(())
     }
 
     async fn read(
@@ -482,6 +498,8 @@ async fn main() -> Result<()> {
                 },
             ));
         }
+        jobs.extend(app.data_disk.monitor());
+        jobs.extend(app.archive_disk.monitor());
         collectors.insert(tenant.clone(), app);
     }
     let runtime = Arc::new(auth::Runtime {
@@ -539,6 +557,7 @@ async fn main() -> Result<()> {
         .route("/api/alerts/rules/{id}", delete(delete_rule))
         .route("/api/alerts/ack/{id}", post(acknowledge))
         .route("/api/alerts/evaluate", post(evaluate))
+        .route("/api/system/ready", get(ready))
         .route("/api/system/status", get(status))
         .route("/api/system/purge", post(purge_route))
         .layer(axum::middleware::from_fn_with_state(
@@ -627,6 +646,7 @@ fn observe_intake(app: &App, result: &Api) {
     count.fetch_add(1, Ordering::Relaxed);
 }
 async fn receive(app: &App, kind: Kind, request: Request) -> Api {
+    app.check_disk()?;
     let permit = app.decode.acquire().await?;
     let gzip = request
         .headers()
@@ -694,6 +714,7 @@ async fn receive(app: &App, kind: Kind, request: Request) -> Api {
     if size > app.writer.bytes {
         return Err(ApiError::Limit);
     }
+    app.check_disk()?;
     app.writer
         .submit_batch(items, size)
         .await
@@ -1183,6 +1204,21 @@ async fn purge_route(Extension(app): Extension<App>, Query(q): Query<queries::Qu
     )
     .into_response())
 }
+async fn ready(Extension(app): Extension<App>) -> Response {
+    let writable = app.writer.running() && !app.data_disk.blocked();
+    let status = if writable {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"ready":writable})),
+    )
+        .into_response()
+}
+
 async fn status(Extension(app): Extension<App>, Query(q): Query<queries::Query>) -> Api {
     // Avoid count(DISTINCT trace_id) and archive scans when sampling
     // physical allocation. No path or other tenant's catalog is returned.
@@ -1258,6 +1294,11 @@ fn runtime_status(state: &Collector, light: bool) -> Value {
         "committedBatches":load(&stats.success),"rolledBackBatches":load(&stats.rollback),"rejectedWrites":load(&stats.rejected),
         "ingest":{"accepted":load(&intake.accepted),"invalidPayload":load(&intake.invalid),
                   "payloadTooLarge":load(&intake.oversized),"storageUnavailable":load(&intake.unavailable)}
+    });
+    data["diskGuard"] = json!({
+        "data":state.data_disk.status(),"archive":state.archive_disk.status(),
+        "rejectedRequests":load(&intake.disk_rejected),"deferredTierTicks":load(&state.deferred_ticks),
+        "writerRunning":state.writer.running()
     });
     if let Some(path) = path {
         data["writerWarmup"] =

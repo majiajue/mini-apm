@@ -24,4 +24,16 @@ mkdir -m 700 "$1"
 cp -L "$DUCKDB_LIB_DIR/$lib" "$1/$lib"
 cp "${CARGO_TARGET_DIR:-$root/collector-rust/target}/release/$bin" "$1/$bin"
 chmod 700 "$1/$lib" "$1/$bin"
+cp "$root/scripts/collector-snapshot.py" "$1/"
+cp "$root/../LICENSE" "$1/"
+chmod 600 "$1/collector-snapshot.py" "$1/LICENSE"
+(
+    cd "$1"
+    files=("$bin" "$lib" collector-snapshot.py LICENSE)
+    if command -v sha256sum >/dev/null; then
+        sha256sum "${files[@]}" > SHA256SUMS
+    else
+        shasum -a 256 "${files[@]}" > SHA256SUMS
+    fi
+)
 echo "Collector ready in $1"

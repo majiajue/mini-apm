@@ -48,6 +48,8 @@ Each trace should show three services and eight spans. Run `bash scripts/stop-al
 
 Configure TLS and tenant credentials on the Rust collector and set `MINI_OTLP_PORT=4318`. Send OTLP/HTTP to `/v1/traces`, `/v1/logs` and `/v1/metrics` using the tenant's ingestion token.
 
+For a self-hosted pilot, monitor `GET /api/system/ready` with each tenant's query credential. The embedded collector pauses new ingestion when the data volume runs low. A separate cold volume can pause archiving independently. Test [disk protection](docs/production-ingest.md#磁盘保护和就绪检查) and [offline backup and restore](docs/production-ingest.md#离线备份和恢复) before onboarding services.
+
 ## Application log search
 
 Open `/#logs` on the Rust collector to search **TRACE through FATAL**, including startup messages and background jobs. Filter by service, instance, level and message. For Chinese logs, use dictionary segmentation, an incremental bigram index, all or any terms, and phrase exclusions.
@@ -114,18 +116,18 @@ Set `MINI_COLLECTOR` and `MINI_SERVICE` per application. The HTTP probes share a
 
 ### 10 million application logs with live writes and archiving
 
-A local Rust collector started with **10 million logs and 1 million traces**. For 10 minutes, 32 HTTPS clients searched rolling ten-hour windows while a separate client opened trace details. Two writers each sent 10 batches of 32 records per second, one for logs and one for spans. Three hourly partitions moved to Parquet during the run.
+A local Rust collector on macOS arm64 started with **10 million logs and 1 million traces**. For 600 seconds, 32 HTTPS search clients queried rolling ten-hour windows alongside trace and anomaly queries. A separate load generator process sent two streams of 10 batches/s, each containing 32 logs or 32 spans. The collector archived 3 million logs to Parquet on the same internal drive.
 
 | Measurement | Full run | During archiving |
 | --- | ---: | ---: |
-| Log batch write P95 / P99 | 30.62 / 593.53 ms | 65.73 / 115.17 ms |
-| Span batch write P95 / P99 | 31.73 / 594.23 ms | 80.85 / 115.09 ms |
-| Trace detail P95 | 3.38 ms | 38.04 ms |
-| Log search P95 | 58.21 ms | 175.66 ms |
+| Log batch write P95 / P99 | 15.41 / 20.59 ms | 14.29 / 37.90 ms |
+| Span batch write P95 / P99 | 15.45 / 20.47 ms | 14.24 / 37.97 ms |
+| Trace detail P95 | 6.21 ms | 7.14 ms |
+| Log search P95 | 39.90 ms | 41.86 ms |
 
-The collector served **862.66 log searches/s** with **457.39 MiB peak sampled RSS**. All 517,635 searches succeeded. The write queue peaked at six requests and drained without rejections or rollbacks. Hourly row counts and aggregate hashes matched across hot and archived data.
+All 1,288,501 searches succeeded at **2,147 searches/s**. Collector RSS peaked at **466.84 MiB** across startup, warmup, load and idle samples. The queue peaked at three requests and drained without rejections or rollbacks. Hourly counts and hashes matched across hot and archived logs.
 
-Archive windows covered about eight seconds and 80 batches per stream. Write latency includes the time from scheduled submission through acknowledgement. Log search slowed during archival, and the slowest write commit took 3.11 seconds. These synthetic results depend on the workload and disk. [Reproduce the test](docs/production-ingest.md#固定速率滚动窗口) · [Compare the runs](docs/progress.md#466-批量写入长尾与归档提交停顿)
+Write latency runs from scheduled submission through acknowledgment. Each stream had 600 batches per minute and 26, 27 and 27 in the three archive windows. With so few samples, archive P99 equals the slowest batch. The [previous runs](docs/progress.md#479-容量保护离线恢复与逐次归档验收2026-12-20) missed the 100 ms target. This local run isolated the writers from the search clients and kept the same collector build. Hardware and background activity affect results. [Reproduce the test](docs/production-ingest.md#固定速率滚动窗口) · [See the detailed results](docs/progress.md#480-独立定时写入进程与归档尾延迟复测2026-12-20)
 
 ### Trace lists and metrics
 

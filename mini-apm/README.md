@@ -6,6 +6,8 @@
 
 Rust 7072 使用内嵌 DuckDB 时，可在「智能异常」按服务查看周期基线和弱异常，点击异常分钟查看根因候选、故障传播和采样影响范围，沿调用关系反查链路、慢 SQL 和应用日志。[触发条件和复测命令](../docs/production-ingest.md#adaptive-alerts)
 
+Rust 7072 的上线检查见[磁盘保护和就绪检查](../docs/production-ingest.md#磁盘保护和就绪检查)与[离线备份和恢复](../docs/production-ingest.md#离线备份和恢复)。用查询凭据检查当前租户的 `/api/system/ready`。从 `/api/system/status?light=true` 的 `diskGuard` 查看数据卷与归档卷的空间、拒收次数和跳过的归档轮数。
+
 ## 快速开始
 
 ```bash
